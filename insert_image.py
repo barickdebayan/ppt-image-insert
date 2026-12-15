@@ -319,10 +319,11 @@ def is_transient_error(exc: Exception) -> bool:
 
 def generate_mock_image(label: str, out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    img = Image.new("RGB", (800, 600), color=(232, 240, 254))
+    img = Image.new("RGB", (800, 600), color=(210, 227, 252))
     draw = ImageDraw.Draw(img)
-    draw.rectangle([20, 20, 780, 580], outline=(25, 103, 210), width=6)
-    draw.text((60, 270), f"MOCK 4:3 - {label}", fill=(23, 23, 23))
+    draw.rectangle([16, 16, 784, 584], outline=(25, 103, 210), width=10)
+    draw.rectangle([40, 210, 760, 390], fill=(25, 103, 210))
+    draw.text((70, 285), f"MOCK 4:3 - {label}", fill=(255, 255, 255))
     temp_path = out_path.with_suffix(".tmp.png")
     img.save(temp_path, format="PNG")
     os.replace(temp_path, out_path)
@@ -419,19 +420,12 @@ def remove_or_clear_prompt_shape(shape) -> None:
 
 
 def insert_image_into_slide(slide, img_path: Path, target: SlideTarget) -> None:
-    """Insert image inside target bounds preserving aspect ratio and z-order, then remove prompt shape."""
+    """Insert image inside target bounds preserving aspect ratio, then remove prompt shape."""
     x, y, w, h = compute_fitted_box(
         img_path, target.left, target.top, target.width, target.height
     )
-    pic = slide.shapes.add_picture(str(img_path), Emu(x), Emu(y), width=Emu(w), height=Emu(h))
-
-    sp_tree = slide.shapes._spTree
-    pic_el = pic._element
-    sp_tree.remove(pic_el)
-    insert_pos = min(max(target.top_level_shape_index, 0), len(sp_tree))
-    sp_tree.insert(insert_pos, pic_el)
-
     remove_or_clear_prompt_shape(target.prompt_shape)
+    slide.shapes.add_picture(str(img_path), Emu(x), Emu(y), width=Emu(w), height=Emu(h))
 
 
 def save_presentation_safely(prs: Presentation, output_path: Path) -> None:
