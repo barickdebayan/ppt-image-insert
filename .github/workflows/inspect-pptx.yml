@@ -1,0 +1,69 @@
+name: Inspect PPTX Prompts
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_pptx:
+        description: "PPTX filename in repo root"
+        required: true
+        default: "KNM_Werk_en_Inkomen.pptx"
+        type: string
+
+jobs:
+  inspect-deck:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install python-pptx lxml
+
+      - name: Inspect XML and speaker notes for prompts
+        env:
+          PPTX_FILE: ${{ inputs.source_pptx }}
+        run: |
+          python - <<'EOF'
+          import os
+          from lxml import etree
+          from pptx import Presentation
+
+          pptx_path = os.environ["PPTX_FILE"]
+          prs = Presentation(pptx_path)
+          print(f"Loaded '{pptx_path}' with {len(prs.slides)} slides.")
+
+          prompt_slides = 0
+          for idx, slide in enumerate(prs.slides, start=1):
+              a_texts = [el.text for el in slide._element.xpath(".//*[local-name()='t']") if el.text]
+              joined_slide = "\n".join(a_texts)
+
+              notes_texts = []
+              if slide.has_notes_slide:
+                  notes_texts = [
+                      el.text for el in slide.notes_slide._element.xpath(".//*[local-name()='t']") if el.text
+                  ]
+              joined_notes = "\n".join(notes_texts)
+
+              if "prompt" in joined_slide.lower() or "prompt" in joined_notes.lower():
+                  prompt_slides += 1
+                  print(f"=== Slide {idx} ===")
+                  if "prompt" in joined_slide.lower():
+                      for line in joined_slide.splitlines():
+                          if "prompt" in line.lower() or "vraag" in line.lower():
+                              print("  [SLIDE]", line.strip())
+                      for t_el in slide._element.xpath(".//*[local-name()='t']"):
+                          if t_el.text and "prompt" in t_el.text.lower():
+                              ancestors = [etree.QName(a).localname for a in t_el.iterancestors()][:6]
+                              print("  [TAGS ]", " -> ".join(reversed(ancestors)), "| text:", repr(t_el.text))
+                  if "prompt" in joined_notes.lower():
+                      print("  [NOTES]", joined_notes.strip()[:200])
+
+          print(f"\nTotal slides mentioning 'prompt': {prompt_slides}")
+          EOF
