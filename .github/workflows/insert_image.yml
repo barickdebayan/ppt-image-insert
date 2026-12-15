@@ -28,14 +28,6 @@ on:
         required: false
         default: false
         type: boolean
-      commit_progress:
-        description: "Commit updated PPTX and cached PNGs back to the repo (keep false to only upload artifact)?"
-        required: false
-        default: false
-        type: boolean
-
-permissions:
-  contents: write
 
 jobs:
   run-slide-inserter:
@@ -46,7 +38,6 @@ jobs:
       INPUT_IGNORE_SLIDES: ${{ inputs.ignore_slides }}
       INPUT_USE_SECOND_KEY: ${{ inputs.use_second_key }}
       INPUT_MOCK_TEST: ${{ inputs.mock_test }}
-      INPUT_COMMIT_PROGRESS: ${{ inputs.commit_progress }}
 
     steps:
       - name: Checkout repository
@@ -98,39 +89,6 @@ jobs:
           fi
 
           python insert_image.py "$INPUT_SOURCE_PPTX" "${PRIMARY_KEY:-mock}" "${EXTRA_ARGS[@]}"
-
-      - name: Commit updated PPTX and image cache (full or partial progress)
-        if: (!cancelled()) && inputs.commit_progress
-        env:
-          INSERTER_OUTCOME: ${{ steps.run_inserter.outcome }}
-        run: |
-          set -euo pipefail
-
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          paths_to_add=()
-          for match in *_updated.pptx generated_images_*/; do
-            if [ -e "$match" ]; then
-              paths_to_add+=("$match")
-            fi
-          done
-
-          if [ "${#paths_to_add[@]}" -gt 0 ]; then
-            git add -f -- "${paths_to_add[@]}"
-          fi
-
-          if ! git diff --staged --quiet; then
-            if [ "$INSERTER_OUTCOME" = "success" ]; then
-              COMMIT_MSG="Update ${INPUT_SOURCE_PPTX} from slide ${INPUT_START_SLIDE_NO} (complete)"
-            else
-              COMMIT_MSG="Checkpoint ${INPUT_SOURCE_PPTX} from slide ${INPUT_START_SLIDE_NO} (partial progress after ${INSERTER_OUTCOME})"
-            fi
-            git commit -m "$COMMIT_MSG"
-            git push
-          else
-            echo "No file changes to commit."
-          fi
 
       - name: Upload workflow artifact
         if: (!cancelled())
