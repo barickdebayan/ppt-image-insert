@@ -23,6 +23,7 @@ from google import genai
 from google.genai import types
 from PIL import Image, ImageDraw, ImageOps
 from pptx import Presentation
+from pptx.enum.shapes import MSO_SHAPE_TYPE
 from pptx.util import Emu
 
 # ---------------------------------------------------------------------------
@@ -45,7 +46,8 @@ class QuotaExhaustedError(Exception):
 @dataclass
 class SlideTarget:
     slide_index_1based: int
-    prompt_shape_index: int
+    prompt_shape: object
+    top_level_shape_index: int
     left: int
     top: int
     width: int
@@ -145,6 +147,24 @@ def parse_cli_args(argv: list[str]) -> tuple[str, Path, str, int, bool, set[int]
     return script_name, source_pptx, api_key, final_start_slide, mock_mode, ignored_slides
 
 
+def iter_all_shapes(shapes):
+    """Yield (shape, top_level_shape_index) across top-level and grouped shapes."""
+    for top_idx, shape in enumerate(shapes):
+        if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+            for child in iter_group_children(shape):
+                yield child, top_idx
+        else:
+            yield shape, top_idx
+
+
+def iter_group_children(group_shape):
+    for child in group_shape.shapes:
+        if child.shape_type == MSO_SHAPE_TYPE.GROUP:
+            yield from iter_group_children(child)
+        else:
+            yield child
+
+
 def extract_prompt_from_text(text: str) -> Optional[str]:
     match = IMAGE_PROMPT_RE.search(text)
     if not match:
@@ -154,14 +174,15 @@ def extract_prompt_from_text(text: str) -> Optional[str]:
 
 
 def find_slide_prompt_target(slide, slide_idx_1based: int) -> Optional[tuple[str, SlideTarget]]:
-    """Return (prompt_text, SlideTarget) for the first shape containing 'Image Prompt:'."""
-    for shape_idx, shape in enumerate(slide.shapes):
+    """Return (prompt_text, SlideTarget) for the first shape (including grouped) with 'Image Prompt:'."""
+    for shape, top_idx in iter_all_shapes(slide.shapes):
         if shape.has_text_frame:
             prompt = extract_prompt_from_text(shape.text_frame.text)
             if prompt:
                 return prompt, SlideTarget(
                     slide_index_1based=slide_idx_1based,
-                    prompt_shape_index=shape_idx,
+                    prompt_shape=shape,
+                    top_level_shape_index=top_idx,
                     left=int(shape.left),
                     top=int(shape.top),
                     width=int(shape.width),
@@ -174,7 +195,8 @@ def find_slide_prompt_target(slide, slide_idx_1based: int) -> Optional[tuple[str
                     if prompt:
                         return prompt, SlideTarget(
                             slide_index_1based=slide_idx_1based,
-                            prompt_shape_index=shape_idx,
+                            prompt_shape=shape,
+                            top_level_shape_index=top_idx,
                             left=int(shape.left),
                             top=int(shape.top),
                             width=int(shape.width),
@@ -184,7 +206,7 @@ def find_slide_prompt_target(slide, slide_idx_1based: int) -> Optional[tuple[str
 
 
 def detect_vraag_number(slide) -> Optional[int]:
-    for shape in slide.shapes:
+    for shape, _ in iter_all_shapes(slide.shapes):
         if shape.has_text_frame:
             match = VRAAG_RE.search(shape.text_frame.text)
             if match:
@@ -221,15 +243,12 @@ def scan_question_pairs(
 
         found = find_slide_prompt_target(slide, slide_no)
         if found is None:
-            # Non-question/text/divider slide: break any active pair and skip
             current_pair = None
             continue
 
         prompt_text, target = found
         vraag_num = detect_vraag_number(slide)
 
-        # Only merge with the immediately preceding slide if it was also part of an open
-        # pair (meaning no skipped/non-question slide intervened) and shares the same prompt.
         can_join_previous = (
             current_pair is not None
             and len(current_pair.targets) < 2
@@ -389,16 +408,13 @@ def compute_fitted_box(
     return offset_x, offset_y, fitted_w, fitted_h
 
 
-def remove_or_clear_prompt_shape(slide, shape_idx: int) -> None:
-    """Remove the prompt shape cleanly from the slide XML tree without touching other shapes."""
-    if shape_idx < 0 or shape_idx >= len(slide.shapes):
-        return
-    shape = slide.shapes[shape_idx]
+def remove_or_clear_prompt_shape(shape) -> None:
+    """Remove the prompt shape cleanly from its parent XML element without touching other shapes."""
     sp_element = shape._element
     parent = sp_element.getparent()
     if parent is not None:
         parent.remove(sp_element)
-    elif shape.has_text_frame:
+    elif getattr(shape, "has_text_frame", False):
         shape.text_frame.clear()
 
 
@@ -412,15 +428,10 @@ def insert_image_into_slide(slide, img_path: Path, target: SlideTarget) -> None:
     sp_tree = slide.shapes._spTree
     pic_el = pic._element
     sp_tree.remove(pic_el)
-    insert_pos = min(max(target.prompt_shape_index, 0), len(sp_tree))
+    insert_pos = min(max(target.top_level_shape_index, 0), len(sp_tree))
     sp_tree.insert(insert_pos, pic_el)
 
-    adjusted_prompt_idx = (
-        target.prompt_shape_index + 1
-        if insert_pos <= target.prompt_shape_index
-        else target.prompt_shape_index
-    )
-    remove_or_clear_prompt_shape(slide, adjusted_prompt_idx)
+    remove_or_clear_prompt_shape(target.prompt_shape)
 
 
 def save_presentation_safely(prs: Presentation, output_path: Path) -> None:
