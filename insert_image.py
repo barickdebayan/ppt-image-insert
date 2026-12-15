@@ -4,8 +4,11 @@ Sequential Gemini image generator and non-destructive slide inserter for .pptx d
 Usage:
     python insert_image.py <source_pptx> <gemini_api_key> [--start-slide N] [--ignore-slides 1,2,...] [--mock]
 
+Optional extra keys via environment variables (used automatically on quota exhaustion):
+    GEMINI_API_KEY_2, GEMINI_API_KEY_3
+
 Example:
-    python insert_image.py KNM_Wonen.pptx abcxyz --start-slide 21 --ignore-slides 1,2,45
+    python insert_image.py KNM_Werk_en_Inkomen.pptx abcxyz --start-slide 1 --ignore-slides 1,2,19
 """
 
 from __future__ import annotations
@@ -147,6 +150,30 @@ def parse_cli_args(argv: list[str]) -> tuple[str, Path, str, int, bool, set[int]
 
     final_start_slide = start_slide_no if start_slide_no is not None else 1
     return script_name, source_pptx, api_key, final_start_slide, mock_mode, ignored_slides
+
+
+def build_key_pool(primary_key: str) -> list[tuple[str, str]]:
+    """Build an ordered deduplicated list of (label, api_key) pairs for failover."""
+    candidates: list[tuple[str, str]] = []
+    if primary_key.strip():
+        candidates.append(("Primary API key", primary_key.strip()))
+
+    for env_name, label in (
+        ("GEMINI_API_KEY", "GEMINI_API_KEY"),
+        ("GEMINI_API_KEY_2", "GEMINI_API_KEY_2"),
+        ("GEMINI_API_KEY_3", "GEMINI_API_KEY_3"),
+    ):
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            candidates.append((label, val))
+
+    pool: list[tuple[str, str]] = []
+    seen_keys: set[str] = set()
+    for label, key in candidates:
+        if key not in seen_keys:
+            seen_keys.add(key)
+            pool.append((label, key))
+    return pool
 
 
 def get_group_transform(group_shape) -> tuple[int, int, int, int, float, float]:
@@ -554,7 +581,13 @@ def main() -> None:
     all_pairs = scan_question_pairs(prs, cache_dir, ignored_slides)
     target_pairs = select_starting_pairs(all_pairs, start_slide_no)
 
-    client = None if mock_mode else genai.Client(api_key=api_key)
+    key_pool = build_key_pool(api_key)
+    key_idx = 0
+    client: Optional[genai.Client] = None
+    if not mock_mode:
+        active_label, active_key = key_pool[key_idx]
+        client = genai.Client(api_key=active_key)
+        print(f"Active Gemini key: {active_label} ({len(key_pool)} key(s) available for failover)")
 
     last_updated_slide: Optional[int] = None
     images_generated_this_run = 0
@@ -584,15 +617,28 @@ def main() -> None:
             else:
                 if not mock_mode and api_calls_made > 0 and PACING_DELAY_SEC > 0:
                     time.sleep(PACING_DELAY_SEC)
-                try:
-                    if mock_mode:
-                        generate_mock_image(pair.label, pair.cache_path)
-                    else:
-                        generate_image_once(client, pair.prompt_text, pair.cache_path)
-                except QuotaExhaustedError as q_err:
-                    halt_reason = f"Quota / rate-limit reached: {q_err}"
-                    next_or_failed_slide = pair.start_slide
-                    raise
+
+                while True:
+                    try:
+                        if mock_mode:
+                            generate_mock_image(pair.label, pair.cache_path)
+                        else:
+                            generate_image_once(client, pair.prompt_text, pair.cache_path)
+                        break
+                    except QuotaExhaustedError as q_err:
+                        if not mock_mode and key_idx + 1 < len(key_pool):
+                            key_idx += 1
+                            next_label, next_key = key_pool[key_idx]
+                            client = genai.Client(api_key=next_key)
+                            print(
+                                f"  [failover] Quota hit on current key ({q_err}); "
+                                f"switching to {next_label} and retrying {pair.label}..."
+                            )
+                            continue
+                        halt_reason = f"Quota / rate-limit reached across all keys: {q_err}"
+                        next_or_failed_slide = pair.start_slide
+                        raise
+
                 api_calls_made += 1
                 images_generated_this_run += 1
                 print(f"  Image status: GENERATED ('{pair.cache_path}')")
