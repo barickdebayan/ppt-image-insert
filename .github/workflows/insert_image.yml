@@ -19,7 +19,7 @@ on:
         default: ""
         type: string
       use_second_key:
-        description: "Use GEMINI_API_KEY_2 secret instead of GEMINI_API_KEY?"
+        description: "Start with GEMINI_API_KEY_2 (failover order: key2 -> key3 -> key1)?"
         required: false
         default: false
         type: boolean
@@ -29,9 +29,9 @@ on:
         default: false
         type: boolean
       commit_progress:
-        description: "Commit updated PPTX and cached PNGs back to the repo (including partial progress)?"
+        description: "Commit updated PPTX and cached PNGs back to the repo (keep false to only upload artifact)?"
         required: false
-        default: true
+        default: false
         type: boolean
 
 permissions:
@@ -65,23 +65,24 @@ jobs:
       - name: Run insert_image.py
         id: run_inserter
         env:
-          KEY_1: ${{ secrets.GEMINI_API_KEY }}
-          KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
+          GEMINI_API_KEY_3: ${{ secrets.GEMINI_API_KEY_3 }}
         run: |
           set -euo pipefail
 
           if [ "$INPUT_USE_SECOND_KEY" = "true" ]; then
-            if [ -z "$KEY_2" ]; then
+            if [ -z "$GEMINI_API_KEY_2" ]; then
               echo "Error: use_second_key is true, but GEMINI_API_KEY_2 secret is empty." >&2
               exit 1
             fi
-            ACTIVE_KEY="$KEY_2"
+            PRIMARY_KEY="$GEMINI_API_KEY_2"
           else
-            ACTIVE_KEY="$KEY_1"
+            PRIMARY_KEY="$GEMINI_API_KEY"
           fi
 
-          if [ "$INPUT_MOCK_TEST" = "false" ] && [ -z "$ACTIVE_KEY" ]; then
-            echo "Error: Selected Gemini API key secret is missing or empty." >&2
+          if [ "$INPUT_MOCK_TEST" = "false" ] && [ -z "$PRIMARY_KEY" ] && [ -z "$GEMINI_API_KEY_2" ] && [ -z "$GEMINI_API_KEY_3" ]; then
+            echo "Error: No Gemini API key secret (GEMINI_API_KEY, GEMINI_API_KEY_2, GEMINI_API_KEY_3) is set." >&2
             exit 1
           fi
 
@@ -96,7 +97,7 @@ jobs:
             EXTRA_ARGS+=(--mock)
           fi
 
-          python insert_image.py "$INPUT_SOURCE_PPTX" "${ACTIVE_KEY:-mock}" "${EXTRA_ARGS[@]}"
+          python insert_image.py "$INPUT_SOURCE_PPTX" "${PRIMARY_KEY:-mock}" "${EXTRA_ARGS[@]}"
 
       - name: Commit updated PPTX and image cache (full or partial progress)
         if: (!cancelled()) && inputs.commit_progress
