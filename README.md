@@ -22,7 +22,7 @@ Generates images for slide decks using **Cloudflare Workers AI** (`@cf/black-for
 ### Step 1: Prepare Repository Files
 
 1. Ensure `insert_image.py`, `.github/workflows/insert-images.yml`, and `requirements.txt` are up to date on your target branch.
-2. Confirm the source presentation (for example, `KNM_Werk_en_Inkomen.pptx`) is present in the repository root.
+2. Confirm the source presentation (for example, `ABCD.pptx`) is present in the repository root.
 3. Verify `requirements.txt` contains `python-pptx` and `Pillow`.
 
 ### Step 2: Create Cloudflare Workers AI Credentials
@@ -53,7 +53,7 @@ Before spending daily Workers AI quota on a full run, verify slide pairing, igno
 1. Open **Actions -> Insert Question Images into PPTX -> Run workflow**.
 2. Select the branch containing your updated files.
 3. Enter the workflow inputs:
-   - `source_pptx`: `KNM_Werk_en_Inkomen.pptx`
+   - `source_pptx`: `KABCD.pptx`
    - `start_slide_no`: `1`
    - `ignore_slides`: `1,2,19,36,57,74,95,116,133,158,187,204`
    - `mock_test`: `true`
@@ -62,7 +62,7 @@ Before spending daily Workers AI quota on a full run, verify slide pairing, igno
    - Confirm `MODE: MOCK`, the expected `Detected pairs` count, `Start slide`, and `Ignored slides`.
    - Verify ignored slides and non-question/divider slides are not treated as target slides or merged across breaks.
    - Check the final `--- Summary ---` block.
-6. Download the `deck-output-slide-1` artifact from the workflow summary page and spot-check slides in `KNM_Werk_en_Inkomen_updated.pptx` to confirm image placement, aspect ratio, and removal of `Image Prompt:` shapes.
+6. Download the `deck-output-slide-1` artifact from the workflow summary page and spot-check slides in `ABCD.pptx` to confirm image placement, aspect ratio, and removal of `Image Prompt:` shapes.
 7. Do not reuse mock-generated PNGs or a mock-updated PPTX for live generation—start a fresh live run from `start_slide_no: 1` with `mock_test: false`.
 
 ### Step 5: Run Live Image Generation with Cloudflare Workers AI
@@ -70,7 +70,7 @@ Before spending daily Workers AI quota on a full run, verify slide pairing, igno
 1. Open **Actions -> Insert Question Images into PPTX -> Run workflow**.
 2. Select your target branch.
 3. Enter the workflow inputs:
-   - `source_pptx`: `KNM_Werk_en_Inkomen.pptx`
+   - `source_pptx`: `ABCD.pptx`
    - `start_slide_no`: `1`
    - `ignore_slides`: `1,2,19,36,57,74,95,116,133,158,187,204`
    - `mock_test`: `false`
@@ -97,12 +97,12 @@ pip install -r requirements.txt
 Run live generation locally:
 
 ```bash
-python insert_image.py KNM_Werk_en_Inkomen.pptx <CF_ACCOUNT_ID> <CF_API_TOKEN> \
+python insert_image.py ABCD.pptx <CF_ACCOUNT_ID> <CF_API_TOKEN> \
   --start-slide 1 \
   --ignore-slides 1,2,19,36,57,74,95,116,133,158,187,204
 
   ```bash
-  python insert_image.py KNM_Werk_en_Inkomen.pptx mock mock \
+  python insert_image.py ABCD.pptx mock mock \
   --mock \
   --start-slide 1 \
   --ignore-slides 1,2,19,36,57,74,95,116,133,158,187,204
