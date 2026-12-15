@@ -98,12 +98,7 @@ pip install -r requirements.txt
 Run live generation locally:
 
 ```bash
-python insert_image.py ABCD.pptx <CF_ACCOUNT_ID> <CF_API_TOKEN> \
+python insert_image.py KNM_Werk_en_Inkomen.pptx <CF_ACCOUNT_ID> <CF_API_TOKEN> \
   --start-slide 1 \
   --ignore-slides 1,2,19,36,57,74,95,116,133,158,187,204
-
-  ```bash
-  python insert_image.py ABCD.pptx mock mock \
-  --mock \
-  --start-slide 1 \
-  --ignore-slides 1,2,19,36,57,74,95,116,133,158,187,204
+```
