@@ -1,0 +1,142 @@
+name: Insert Question Images into PPTX
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_pptx:
+        description: "Source PPTX filename in repo root (e.g., KNM_Werk_en_Inkomen.pptx)"
+        required: true
+        default: "KNM_Werk_en_Inkomen.pptx"
+        type: string
+      start_slide_no:
+        description: "1-based starting slide number (default: 1)"
+        required: true
+        default: "1"
+        type: string
+      ignore_slides:
+        description: "Optional comma-separated 1-based slides to ignore (e.g., 1,2,19,36)"
+        required: false
+        default: ""
+        type: string
+      use_second_key:
+        description: "Use GEMINI_API_KEY_2 secret instead of GEMINI_API_KEY?"
+        required: false
+        default: false
+        type: boolean
+      mock_test:
+        description: "Run local mock images (no Gemini API calls/quota used) to test pipeline?"
+        required: false
+        default: false
+        type: boolean
+      commit_progress:
+        description: "Commit updated PPTX and cached PNGs back to the repo (including partial progress)?"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  run-slide-inserter:
+    runs-on: ubuntu-latest
+    env:
+      INPUT_SOURCE_PPTX: ${{ inputs.source_pptx }}
+      INPUT_START_SLIDE_NO: ${{ inputs.start_slide_no }}
+      INPUT_IGNORE_SLIDES: ${{ inputs.ignore_slides }}
+      INPUT_USE_SECOND_KEY: ${{ inputs.use_second_key }}
+      INPUT_MOCK_TEST: ${{ inputs.mock_test }}
+      INPUT_COMMIT_PROGRESS: ${{ inputs.commit_progress }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run insert_image.py
+        id: run_inserter
+        env:
+          KEY_1: ${{ secrets.GEMINI_API_KEY }}
+          KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
+        run: |
+          set -euo pipefail
+
+          if [ "$INPUT_USE_SECOND_KEY" = "true" ]; then
+            if [ -z "$KEY_2" ]; then
+              echo "Error: use_second_key is true, but GEMINI_API_KEY_2 secret is empty." >&2
+              exit 1
+            fi
+            ACTIVE_KEY="$KEY_2"
+          else
+            ACTIVE_KEY="$KEY_1"
+          fi
+
+          if [ "$INPUT_MOCK_TEST" = "false" ] && [ -z "$ACTIVE_KEY" ]; then
+            echo "Error: Selected Gemini API key secret is missing or empty." >&2
+            exit 1
+          fi
+
+          EXTRA_ARGS=()
+          if [ -n "$INPUT_START_SLIDE_NO" ]; then
+            EXTRA_ARGS+=(--start-slide "$INPUT_START_SLIDE_NO")
+          fi
+          if [ -n "$INPUT_IGNORE_SLIDES" ]; then
+            EXTRA_ARGS+=(--ignore-slides "$INPUT_IGNORE_SLIDES")
+          fi
+          if [ "$INPUT_MOCK_TEST" = "true" ]; then
+            EXTRA_ARGS+=(--mock)
+          fi
+
+          python insert_image.py "$INPUT_SOURCE_PPTX" "${ACTIVE_KEY:-mock}" "${EXTRA_ARGS[@]}"
+
+      - name: Commit updated PPTX and image cache (full or partial progress)
+        if: (!cancelled()) && inputs.commit_progress
+        env:
+          INSERTER_OUTCOME: ${{ steps.run_inserter.outcome }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          paths_to_add=()
+          for match in *_updated.pptx generated_images_*/; do
+            if [ -e "$match" ]; then
+              paths_to_add+=("$match")
+            fi
+          done
+
+          if [ "${#paths_to_add[@]}" -gt 0 ]; then
+            git add -f -- "${paths_to_add[@]}"
+          fi
+
+          if ! git diff --staged --quiet; then
+            if [ "$INSERTER_OUTCOME" = "success" ]; then
+              COMMIT_MSG="Update ${INPUT_SOURCE_PPTX} from slide ${INPUT_START_SLIDE_NO} (complete)"
+            else
+              COMMIT_MSG="Checkpoint ${INPUT_SOURCE_PPTX} from slide ${INPUT_START_SLIDE_NO} (partial progress after ${INSERTER_OUTCOME})"
+            fi
+            git commit -m "$COMMIT_MSG"
+            git push
+          else
+            echo "No file changes to commit."
+          fi
+
+      - name: Upload workflow artifact
+        if: (!cancelled())
+        uses: actions/upload-artifact@v7
+        with:
+          name: deck-output-slide-${{ inputs.start_slide_no }}
+          path: |
+            ./*_updated.pptx
+            ./generated_images_*/
+          if-no-files-found: warn
