@@ -1,40 +1,42 @@
 """
-Sequential Gemini image generator and non-destructive slide inserter for .pptx decks.
+Sequential Cloudflare Workers AI image generator and non-destructive slide inserter for .pptx decks.
 
 Usage:
-    python insert_image.py <source_pptx> <gemini_api_key> [--start-slide N] [--ignore-slides 1,2,...] [--mock]
+    python insert_image.py <source_pptx> <cf_account_id> <cf_api_token> [--start-slide N] [--ignore-slides 1,2,...] [--mock]
 
-Optional extra keys via environment variables (used automatically on quota exhaustion):
-    GEMINI_API_KEY_2, GEMINI_API_KEY_3
-
-Example:
-    python insert_image.py KNM_Werk_en_Inkomen.pptx abcxyz --start-slide 1 --ignore-slides 1,2,19
+Optional extra Cloudflare accounts via environment variables (used automatically on daily quota exhaustion):
+    CF_ACCOUNT_ID_2 + CF_API_TOKEN_2
+    CF_ACCOUNT_ID_3 + CF_API_TOKEN_3
 """
 
 from __future__ import annotations
 
+import base64
 import io
+import json
 import os
 import re
 import sys
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from google import genai
-from google.genai import types
 from PIL import Image, ImageDraw, ImageOps
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 from pptx.util import Emu
 
 # ---------------------------------------------------------------------------
-# Configurable settings (no API keys or deck filenames hardcoded)
+# Configurable settings
 # ---------------------------------------------------------------------------
-IMAGE_MODEL = "gemini-2.5-flash-image"
-ASPECT_RATIO = "4:3"
-PACING_DELAY_SEC = 2.0
+CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"
+IMAGE_WIDTH = 1024
+IMAGE_HEIGHT = 768  # Exact 4:3 aspect ratio
+FLUX_STEPS = 4  # Optimal for flux-1-schnell (fast & low neuron cost)
+PACING_DELAY_SEC = 1.5
 MAX_TRANSIENT_RETRIES = 3
 INITIAL_BACKOFF_SEC = 2.0
 
@@ -45,7 +47,7 @@ VRAAG_RE = re.compile(r"\bVraag\s+(\d+)\b", re.IGNORECASE)
 
 
 class QuotaExhaustedError(Exception):
-    """Raised when Gemini API returns HTTP 429 or RESOURCE_EXHAUSTED."""
+    """Raised when Cloudflare Workers AI daily neuron/rate limit is reached."""
 
 
 @dataclass
@@ -96,7 +98,7 @@ def parse_start_slide_value(raw: str) -> int:
         sys.exit(2)
 
 
-def parse_cli_args(argv: list[str]) -> tuple[str, Path, str, int, bool, set[int]]:
+def parse_cli_args(argv: list[str]) -> tuple[str, Path, str, str, int, bool, set[int]]:
     script_name = Path(argv[0]).name if argv else "insert_image.py"
     mock_mode = False
     ignored_slides: set[int] = set()
@@ -134,45 +136,59 @@ def parse_cli_args(argv: list[str]) -> tuple[str, Path, str, int, bool, set[int]
             positional.append(arg)
             i += 1
 
-    if len(positional) != 2:
+    if len(positional) != 3:
         print(
-            f"Usage: python {script_name} <source_pptx> <gemini_api_key> "
+            f"Usage: python {script_name} <source_pptx> <cf_account_id> <cf_api_token> "
             f"[--start-slide N] [--ignore-slides 1,2,...] [--mock]",
             file=sys.stderr,
         )
         sys.exit(2)
 
     source_pptx = Path(positional[0])
-    api_key = positional[1].strip()
-    if not api_key and not mock_mode:
-        print("Error: gemini_api_key must not be empty.", file=sys.stderr)
+    account_id = positional[1].strip()
+    api_token = positional[2].strip()
+    if (not account_id or not api_token) and not mock_mode:
+        print("Error: cf_account_id and cf_api_token must not be empty.", file=sys.stderr)
         sys.exit(2)
 
     final_start_slide = start_slide_no if start_slide_no is not None else 1
-    return script_name, source_pptx, api_key, final_start_slide, mock_mode, ignored_slides
+    return (
+        script_name,
+        source_pptx,
+        account_id,
+        api_token,
+        final_start_slide,
+        mock_mode,
+        ignored_slides,
+    )
 
 
-def build_key_pool(primary_key: str) -> list[tuple[str, str]]:
-    """Build an ordered deduplicated list of (label, api_key) pairs for failover."""
-    candidates: list[tuple[str, str]] = []
-    if primary_key.strip():
-        candidates.append(("Primary API key", primary_key.strip()))
+def build_cf_credential_pool(
+    primary_account_id: str, primary_token: str
+) -> list[tuple[str, str, str]]:
+    """Build ordered deduplicated list of (label, account_id, api_token) tuples."""
+    candidates: list[tuple[str, str, str]] = []
+    if primary_account_id.strip() and primary_token.strip():
+        candidates.append(
+            ("Primary Cloudflare account", primary_account_id.strip(), primary_token.strip())
+        )
 
-    for env_name, label in (
-        ("GEMINI_API_KEY", "GEMINI_API_KEY"),
-        ("GEMINI_API_KEY_2", "GEMINI_API_KEY_2"),
-        ("GEMINI_API_KEY_3", "GEMINI_API_KEY_3"),
+    for acct_env, tok_env, label in (
+        ("CF_ACCOUNT_ID", "CF_API_TOKEN", "CF_ACCOUNT_ID"),
+        ("CF_ACCOUNT_ID_2", "CF_API_TOKEN_2", "CF_ACCOUNT_ID_2"),
+        ("CF_ACCOUNT_ID_3", "CF_API_TOKEN_3", "CF_ACCOUNT_ID_3"),
     ):
-        val = os.environ.get(env_name, "").strip()
-        if val:
-            candidates.append((label, val))
+        acct = os.environ.get(acct_env, "").strip()
+        tok = os.environ.get(tok_env, "").strip()
+        if acct and tok:
+            candidates.append((label, acct, tok))
 
-    pool: list[tuple[str, str]] = []
-    seen_keys: set[str] = set()
-    for label, key in candidates:
-        if key not in seen_keys:
-            seen_keys.add(key)
-            pool.append((label, key))
+    pool: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for label, acct, tok in candidates:
+        if (acct, tok) not in seen:
+            seen.add((acct, tok))
+            pool.append((label, acct, tok))
     return pool
 
 
@@ -412,25 +428,31 @@ def is_valid_cached_image(path: Path) -> bool:
         return False
 
 
-def is_quota_error(exc: Exception) -> bool:
-    msg = str(exc).upper()
-    return "429" in msg or "RESOURCE_EXHAUSTED" in msg or "QUOTA" in msg
-
-
-def is_transient_error(exc: Exception) -> bool:
-    msg = str(exc).upper()
+def is_quota_error(status_code: Optional[int], message: str) -> bool:
+    msg = message.upper()
+    if status_code == 429:
+        return True
     return any(
         token in msg
         for token in (
-            "500",
-            "502",
-            "503",
-            "504",
-            "UNAVAILABLE",
-            "DEADLINE",
-            "TIMEOUT",
-            "CONNECTION",
+            "NEURON",
+            "QUOTA",
+            "DAILY",
+            "RATE LIMIT",
+            "TOO MANY REQUESTS",
+            "LIMIT EXCEEDED",
+            "10000",
         )
+    )
+
+
+def is_transient_error(status_code: Optional[int], message: str) -> bool:
+    if status_code in (500, 502, 503, 504):
+        return True
+    msg = message.upper()
+    return any(
+        token in msg
+        for token in ("TIMEOUT", "DEADLINE", "CONNECTION", "TEMPORARILY", "UNAVAILABLE")
     )
 
 
@@ -446,36 +468,56 @@ def generate_mock_image(label: str, out_path: Path) -> None:
     os.replace(temp_path, out_path)
 
 
-def generate_image_once(client: genai.Client, prompt: str, out_path: Path) -> None:
-    """Call Gemini image generation with exponential backoff on transient errors."""
+def generate_image_cloudflare(
+    account_id: str, api_token: str, prompt: str, out_path: Path
+) -> None:
+    """Call Cloudflare Workers AI REST API to generate a 4:3 image."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{CF_IMAGE_MODEL}"
+    payload = json.dumps(
+        {
+            "prompt": prompt,
+            "width": IMAGE_WIDTH,
+            "height": IMAGE_HEIGHT,
+            "steps": FLUX_STEPS,
+        }
+    ).encode("utf-8")
+
     backoff = INITIAL_BACKOFF_SEC
 
     for attempt in range(1, MAX_TRANSIENT_RETRIES + 1):
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {api_token}",
+                "Content-Type": "application/json",
+                "User-Agent": "KNM-Slide-Inserter/1.0",
+            },
+            method="POST",
+        )
         try:
-            response = client.models.generate_content(
-                model=IMAGE_MODEL,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_modalities=["IMAGE"],
-                    image_config=types.ImageConfig(aspect_ratio=ASPECT_RATIO),
-                ),
-            )
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                content_type = resp.headers.get("Content-Type", "").lower()
+                raw_bytes = resp.read()
 
-            image_bytes: Optional[bytes] = None
-            parts = getattr(response, "parts", None) or []
-            if not parts and getattr(response, "candidates", None):
-                content = getattr(response.candidates[0], "content", None)
-                parts = getattr(content, "parts", None) or []
+            if "application/json" in content_type or raw_bytes[:1] == b"{":
+                parsed = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                if not parsed.get("success", True):
+                    err_text = json.dumps(parsed.get("errors") or parsed)
+                    if is_quota_error(None, err_text):
+                        raise QuotaExhaustedError(err_text)
+                    raise RuntimeError(f"Cloudflare API error: {err_text}")
 
-            for part in parts:
-                inline = getattr(part, "inline_data", None)
-                if inline and getattr(inline, "data", None):
-                    image_bytes = inline.data
-                    break
-
-            if not image_bytes:
-                raise RuntimeError("Gemini response contained no inline image data.")
+                result = parsed.get("result") or {}
+                b64_img = result.get("image")
+                if not b64_img:
+                    raise RuntimeError(
+                        f"Cloudflare JSON response missing 'result.image': {list(result.keys())}"
+                    )
+                image_bytes = base64.b64decode(b64_img)
+            else:
+                image_bytes = raw_bytes
 
             with Image.open(io.BytesIO(image_bytes)) as pil_img:
                 normalized = ImageOps.exif_transpose(pil_img).convert("RGB")
@@ -487,12 +529,31 @@ def generate_image_once(client: genai.Client, prompt: str, out_path: Path) -> No
                 raise RuntimeError(f"Saved image failed verification: {out_path}")
             return
 
-        except Exception as exc:
-            if is_quota_error(exc):
-                raise QuotaExhaustedError(str(exc)) from exc
-            if is_transient_error(exc) and attempt < MAX_TRANSIENT_RETRIES:
+        except urllib.error.HTTPError as http_err:
+            err_body = http_err.read().decode("utf-8", errors="replace")
+            full_msg = f"HTTP {http_err.code}: {err_body}"
+            if is_quota_error(http_err.code, err_body):
+                raise QuotaExhaustedError(full_msg) from http_err
+            if is_transient_error(http_err.code, err_body) and attempt < MAX_TRANSIENT_RETRIES:
                 print(
-                    f"  [retry {attempt}/{MAX_TRANSIENT_RETRIES}] Transient error: {exc} "
+                    f"  [retry {attempt}/{MAX_TRANSIENT_RETRIES}] Transient error: {full_msg} "
+                    f"(sleeping {backoff:.1f}s)"
+                )
+                time.sleep(backoff)
+                backoff *= 2
+                continue
+            raise RuntimeError(full_msg) from http_err
+
+        except QuotaExhaustedError:
+            raise
+
+        except Exception as exc:
+            msg = str(exc)
+            if is_quota_error(None, msg):
+                raise QuotaExhaustedError(msg) from exc
+            if is_transient_error(None, msg) and attempt < MAX_TRANSIENT_RETRIES:
+                print(
+                    f"  [retry {attempt}/{MAX_TRANSIENT_RETRIES}] Transient error: {msg} "
                     f"(sleeping {backoff:.1f}s)"
                 )
                 time.sleep(backoff)
@@ -558,14 +619,20 @@ def select_starting_pairs(pairs: list[QuestionPair], start_slide_no: int) -> lis
 
 def print_resume_command(script_name: str, source_pptx: Path, next_slide_no: int) -> None:
     print(
-        f"Resume with: python {script_name} {source_pptx} <NEW_GEMINI_API_KEY> --start-slide {next_slide_no}"
+        f"Resume with: python {script_name} {source_pptx} <CF_ACCOUNT_ID> <CF_API_TOKEN> --start-slide {next_slide_no}"
     )
 
 
 def main() -> None:
-    script_name, source_pptx, api_key, start_slide_no, mock_mode, ignored_slides = parse_cli_args(
-        sys.argv
-    )
+    (
+        script_name,
+        source_pptx,
+        account_id,
+        api_token,
+        start_slide_no,
+        mock_mode,
+        ignored_slides,
+    ) = parse_cli_args(sys.argv)
 
     if not source_pptx.is_file():
         print(f"Error: source presentation not found: {source_pptx}", file=sys.stderr)
@@ -581,13 +648,16 @@ def main() -> None:
     all_pairs = scan_question_pairs(prs, cache_dir, ignored_slides)
     target_pairs = select_starting_pairs(all_pairs, start_slide_no)
 
-    key_pool = build_key_pool(api_key)
-    key_idx = 0
-    client: Optional[genai.Client] = None
+    cred_pool = build_cf_credential_pool(account_id, api_token)
+    cred_idx = 0
     if not mock_mode:
-        active_label, active_key = key_pool[key_idx]
-        client = genai.Client(api_key=active_key)
-        print(f"Active Gemini key: {active_label} ({len(key_pool)} key(s) available for failover)")
+        active_label, active_acct, active_tok = cred_pool[cred_idx]
+        print(
+            f"Active Cloudflare Workers AI account: {active_label} "
+            f"({len(cred_pool)} account(s) available for failover) | Model: {CF_IMAGE_MODEL}"
+        )
+    else:
+        active_acct, active_tok = "mock", "mock"
 
     last_updated_slide: Optional[int] = None
     images_generated_this_run = 0
@@ -623,19 +693,20 @@ def main() -> None:
                         if mock_mode:
                             generate_mock_image(pair.label, pair.cache_path)
                         else:
-                            generate_image_once(client, pair.prompt_text, pair.cache_path)
+                            generate_image_cloudflare(
+                                active_acct, active_tok, pair.prompt_text, pair.cache_path
+                            )
                         break
                     except QuotaExhaustedError as q_err:
-                        if not mock_mode and key_idx + 1 < len(key_pool):
-                            key_idx += 1
-                            next_label, next_key = key_pool[key_idx]
-                            client = genai.Client(api_key=next_key)
+                        if not mock_mode and cred_idx + 1 < len(cred_pool):
+                            cred_idx += 1
+                            next_label, active_acct, active_tok = cred_pool[cred_idx]
                             print(
-                                f"  [failover] Quota hit on current key ({q_err}); "
+                                f"  [failover] Daily neuron/rate limit hit on current account ({q_err}); "
                                 f"switching to {next_label} and retrying {pair.label}..."
                             )
                             continue
-                        halt_reason = f"Quota / rate-limit reached across all keys: {q_err}"
+                        halt_reason = f"Daily neuron / rate limit reached across all accounts: {q_err}"
                         next_or_failed_slide = pair.start_slide
                         raise
 
