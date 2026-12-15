@@ -1,6 +1,6 @@
 # Automated Question Image Inserter (`insert_image.py`)
 
-Generates images for slide decks using **Cloudflare Workers AI** (`@cf/black-forest-labs/flux-1-schnell`) and inserts them non-destructively into `.pptx` presentations such as `KNM_Werk_en_Inkomen.pptx`.
+Generates images for slide decks using **Cloudflare Workers AI** (`@cf/black-forest-labs/flux-1-schnell`) and inserts them non-destructively into `.pptx` presentations such as `ABCD.pptx`.
 
 ## Overview
 
