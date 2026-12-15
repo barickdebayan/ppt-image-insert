@@ -25,6 +25,9 @@ from PIL import Image, ImageDraw, ImageOps
 from pptx import Presentation
 from pptx.util import Emu
 
+# ---------------------------------------------------------------------------
+# Configurable settings (no API keys or deck filenames hardcoded)
+# ---------------------------------------------------------------------------
 IMAGE_MODEL = "gemini-2.5-flash-image"
 ASPECT_RATIO = "4:3"
 PACING_DELAY_SEC = 2.0
@@ -97,6 +100,15 @@ def parse_cli_args(argv: list[str]) -> tuple[str, Path, str, int, bool]:
     return script_name, source_pptx, api_key, start_slide_no, mock_mode
 
 
+def parse_ignored_slides(raw: str) -> set[int]:
+    ignored: set[int] = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if part.isdigit() and int(part) >= 1:
+            ignored.add(int(part))
+    return ignored
+
+
 def extract_prompt_from_text(text: str) -> Optional[str]:
     match = IMAGE_PROMPT_RE.search(text)
     if not match:
@@ -106,6 +118,7 @@ def extract_prompt_from_text(text: str) -> Optional[str]:
 
 
 def find_slide_prompt_target(slide, slide_idx_1based: int) -> Optional[tuple[str, SlideTarget]]:
+    """Return (prompt_text, SlideTarget) for the first shape containing 'Image Prompt:'."""
     for shape_idx, shape in enumerate(slide.shapes):
         if shape.has_text_frame:
             prompt = extract_prompt_from_text(shape.text_frame.text)
@@ -140,34 +153,62 @@ def detect_vraag_number(slide) -> Optional[int]:
             match = VRAAG_RE.search(shape.text_frame.text)
             if match:
                 return int(match.group(1))
+        if shape.has_table:
+            for row in shape.table.rows:
+                for cell in row.cells:
+                    match = VRAAG_RE.search(cell.text)
+                    if match:
+                        return int(match.group(1))
     return None
 
 
 def scan_question_pairs(prs: Presentation, cache_dir: Path) -> list[QuestionPair]:
+    """
+    Scan slides sequentially, skipping non-question/text slides (such as title or text/divider
+    slides without an 'Image Prompt:', or any explicitly ignored slide numbers via IGNORE_SLIDES).
+    Any non-question or skipped slide breaks pairing so slides on either side are never merged.
+    Pairs up to two consecutive slides sharing the same 'Image Prompt:'.
+    """
+    ignored_slides = parse_ignored_slides(os.environ.get("IGNORE_SLIDES", ""))
     pairs: list[QuestionPair] = []
     auto_seq = 0
     current_pair: Optional[QuestionPair] = None
 
     for idx_0, slide in enumerate(prs.slides):
         slide_no = idx_0 + 1
-        found = find_slide_prompt_target(slide, slide_no)
-        vraag_num = detect_vraag_number(slide)
 
+        if slide_no in ignored_slides:
+            current_pair = None
+            continue
+
+        found = find_slide_prompt_target(slide, slide_no)
         if found is None:
+            # Non-question/text/divider slide: break any active pair and skip
             current_pair = None
             continue
 
         prompt_text, target = found
+        vraag_num = detect_vraag_number(slide)
 
+        # Only merge with the immediately preceding slide if it was also part of an open
+        # pair (meaning no skipped/non-question slide intervened) and shares the same prompt.
         can_join_previous = (
             current_pair is not None
             and len(current_pair.targets) < 2
             and current_pair.end_slide == slide_no - 1
             and current_pair.prompt_text == prompt_text
-            and (vraag_num is None or current_pair.vraag_num is None or vraag_num == current_pair.vraag_num)
+            and (
+                vraag_num is None
+                or current_pair.vraag_num is None
+                or vraag_num == current_pair.vraag_num
+            )
         )
 
         if can_join_previous:
+            if current_pair.vraag_num is None and vraag_num is not None:
+                current_pair.vraag_num = vraag_num
+                current_pair.label = f"Vraag {vraag_num}"
+                current_pair.cache_path = cache_dir / f"vraag_{vraag_num:03d}.png"
             current_pair.targets.append(target)
         else:
             auto_seq += 1
@@ -206,7 +247,16 @@ def is_transient_error(exc: Exception) -> bool:
     msg = str(exc).upper()
     return any(
         token in msg
-        for token in ("500", "502", "503", "504", "UNAVAILABLE", "DEADLINE", "TIMEOUT", "CONNECTION")
+        for token in (
+            "500",
+            "502",
+            "503",
+            "504",
+            "UNAVAILABLE",
+            "DEADLINE",
+            "TIMEOUT",
+            "CONNECTION",
+        )
     )
 
 
@@ -222,6 +272,7 @@ def generate_mock_image(label: str, out_path: Path) -> None:
 
 
 def generate_image_once(client: genai.Client, prompt: str, out_path: Path) -> None:
+    """Call Gemini image generation with exponential backoff on transient errors."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     backoff = INITIAL_BACKOFF_SEC
 
@@ -278,6 +329,7 @@ def generate_image_once(client: genai.Client, prompt: str, out_path: Path) -> No
 def compute_fitted_box(
     img_path: Path, box_left: int, box_top: int, box_width: int, box_height: int
 ) -> tuple[int, int, int, int]:
+    """Fit image inside target bounding box while preserving its aspect ratio (no distortion)."""
     with Image.open(img_path) as im:
         img_w, img_h = im.size
 
@@ -300,6 +352,7 @@ def compute_fitted_box(
 
 
 def remove_or_clear_prompt_shape(slide, shape_idx: int) -> None:
+    """Remove the prompt shape cleanly from the slide XML tree without touching other shapes."""
     if shape_idx < 0 or shape_idx >= len(slide.shapes):
         return
     shape = slide.shapes[shape_idx]
@@ -312,6 +365,7 @@ def remove_or_clear_prompt_shape(slide, shape_idx: int) -> None:
 
 
 def insert_image_into_slide(slide, img_path: Path, target: SlideTarget) -> None:
+    """Insert image inside target bounds preserving aspect ratio and z-order, then remove prompt shape."""
     x, y, w, h = compute_fitted_box(
         img_path, target.left, target.top, target.width, target.height
     )
@@ -338,6 +392,7 @@ def save_presentation_safely(prs: Presentation, output_path: Path) -> None:
 
 
 def select_starting_pairs(pairs: list[QuestionPair], start_slide_no: int) -> list[QuestionPair]:
+    """Start at the question pair containing or starting at start_slide_no."""
     return [pair for pair in pairs if pair.end_slide >= start_slide_no]
 
 
@@ -374,7 +429,8 @@ def main() -> None:
 
     print(
         f"Loaded '{working_source.name}' ({len(prs.slides)} slides). "
-        f"Output: '{output_pptx.name}' | Cache: '{cache_dir}/' | Start slide: {start_slide_no}"
+        f"Output: '{output_pptx.name}' | Cache: '{cache_dir}/' | "
+        f"Detected pairs: {len(all_pairs)} | Start slide: {start_slide_no}"
         f"{' | MODE: MOCK' if mock_mode else ''}"
     )
 
