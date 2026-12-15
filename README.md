@@ -93,6 +93,7 @@ Install dependencies locally:
 
 ```bash
 pip install -r requirements.txt
+```
 
 Run live generation locally:
 
