@@ -13,6 +13,11 @@ on:
         required: true
         default: "1"
         type: string
+      ignore_slides:
+        description: "Optional comma-separated 1-based slides to ignore (up to ~12, e.g., 1,2,45)"
+        required: false
+        default: ""
+        type: string
       use_second_key:
         description: "Use GEMINI_API_KEY_2 secret instead of GEMINI_API_KEY?"
         required: false
@@ -24,7 +29,7 @@ on:
         default: false
         type: boolean
       commit_progress:
-        description: "Commit updated PPTX and cached PNGs back to the repo?"
+        description: "Commit updated PPTX and cached PNGs back to the repo (including partial progress)?"
         required: false
         default: true
         type: boolean
@@ -38,6 +43,7 @@ jobs:
     env:
       INPUT_SOURCE_PPTX: ${{ inputs.source_pptx }}
       INPUT_START_SLIDE_NO: ${{ inputs.start_slide_no }}
+      INPUT_IGNORE_SLIDES: ${{ inputs.ignore_slides }}
       INPUT_USE_SECOND_KEY: ${{ inputs.use_second_key }}
       INPUT_MOCK_TEST: ${{ inputs.mock_test }}
       INPUT_COMMIT_PROGRESS: ${{ inputs.commit_progress }}
@@ -57,6 +63,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run insert_image.py
+        id: run_inserter
         env:
           KEY_1: ${{ secrets.GEMINI_API_KEY }}
           KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
@@ -78,21 +85,29 @@ jobs:
             exit 1
           fi
 
+          EXTRA_ARGS=()
+          if [ -n "$INPUT_START_SLIDE_NO" ]; then
+            EXTRA_ARGS+=(--start-slide "$INPUT_START_SLIDE_NO")
+          fi
+          if [ -n "$INPUT_IGNORE_SLIDES" ]; then
+            EXTRA_ARGS+=(--ignore-slides "$INPUT_IGNORE_SLIDES")
+          fi
           if [ "$INPUT_MOCK_TEST" = "true" ]; then
-            python insert_image.py "$INPUT_SOURCE_PPTX" "${ACTIVE_KEY:-mock}" "$INPUT_START_SLIDE_NO" --mock
-          else
-            python insert_image.py "$INPUT_SOURCE_PPTX" "$ACTIVE_KEY" "$INPUT_START_SLIDE_NO"
+            EXTRA_ARGS+=(--mock)
           fi
 
-      - name: Commit updated PPTX and image cache
-        if: always() && inputs.commit_progress
+          python insert_image.py "$INPUT_SOURCE_PPTX" "${ACTIVE_KEY:-mock}" "${EXTRA_ARGS[@]}"
+
+      - name: Commit updated PPTX and image cache (full or partial progress)
+        if: (!cancelled()) && inputs.commit_progress
+        env:
+          INSERTER_OUTCOME: ${{ steps.run_inserter.outcome }}
         run: |
           set -euo pipefail
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          # Stage only paths that currently exist so missing directories don't error or hide real failures
           paths_to_add=()
           for match in *_updated.pptx generated_images_*/; do
             if [ -e "$match" ]; then
@@ -105,14 +120,19 @@ jobs:
           fi
 
           if ! git diff --staged --quiet; then
-            git commit -m "Update ${INPUT_SOURCE_PPTX} from slide ${INPUT_START_SLIDE_NO}"
+            if [ "$INSERTER_OUTCOME" = "success" ]; then
+              COMMIT_MSG="Update ${INPUT_SOURCE_PPTX} from slide ${INPUT_START_SLIDE_NO} (complete)"
+            else
+              COMMIT_MSG="Checkpoint ${INPUT_SOURCE_PPTX} from slide ${INPUT_START_SLIDE_NO} (partial progress after ${INSERTER_OUTCOME})"
+            fi
+            git commit -m "$COMMIT_MSG"
             git push
           else
             echo "No file changes to commit."
           fi
 
       - name: Upload workflow artifact
-        if: always()
+        if: (!cancelled())
         uses: actions/upload-artifact@v4
         with:
           name: deck-output-slide-${{ inputs.start_slide_no }}
