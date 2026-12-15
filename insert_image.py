@@ -2,10 +2,10 @@
 Sequential Gemini image generator and non-destructive slide inserter for .pptx decks.
 
 Usage:
-    python insert_image.py <source_pptx> <gemini_api_key> [start_slide_no] [--mock]
+    python insert_image.py <source_pptx> <gemini_api_key> [--start-slide N] [--ignore-slides 1,2,...] [--mock]
 
 Example:
-    python insert_image.py KNM_Wonen.pptx abcxyz 21
+    python insert_image.py KNM_Wonen.pptx abcxyz --start-slide 21 --ignore-slides 1,2,45
 """
 
 from __future__ import annotations
@@ -69,14 +69,68 @@ class QuestionPair:
         return max(t.slide_index_1based for t in self.targets)
 
 
-def parse_cli_args(argv: list[str]) -> tuple[str, Path, str, int, bool]:
-    script_name = Path(argv[0]).name if argv else "insert_image.py"
-    mock_mode = "--mock" in argv
-    positional = [arg for arg in argv[1:] if arg != "--mock"]
+def parse_ignored_slides(raw: str) -> set[int]:
+    ignored: set[int] = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if part.isdigit() and int(part) >= 1:
+            ignored.add(int(part))
+    return ignored
 
-    if len(positional) not in (2, 3):
+
+def parse_start_slide_value(raw: str) -> int:
+    try:
+        slide_no = int(raw.strip())
+        if slide_no < 1:
+            raise ValueError("start slide must be >= 1")
+        return slide_no
+    except ValueError as exc:
+        print(f"Error: invalid start slide '{raw}': {exc}", file=sys.stderr)
+        sys.exit(2)
+
+
+def parse_cli_args(argv: list[str]) -> tuple[str, Path, str, int, bool, set[int]]:
+    script_name = Path(argv[0]).name if argv else "insert_image.py"
+    mock_mode = False
+    ignored_slides: set[int] = set()
+    start_slide_no: Optional[int] = None
+    positional: list[str] = []
+
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--mock":
+            mock_mode = True
+            i += 1
+        elif arg == "--start-slide":
+            if i + 1 >= len(argv):
+                print("Error: --start-slide requires a 1-based slide number.", file=sys.stderr)
+                sys.exit(2)
+            start_slide_no = parse_start_slide_value(argv[i + 1])
+            i += 2
+        elif arg.startswith("--start-slide="):
+            start_slide_no = parse_start_slide_value(arg.split("=", 1)[1])
+            i += 1
+        elif arg == "--ignore-slides":
+            if i + 1 >= len(argv):
+                print(
+                    "Error: --ignore-slides requires a comma-separated list of slide numbers.",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            ignored_slides.update(parse_ignored_slides(argv[i + 1]))
+            i += 2
+        elif arg.startswith("--ignore-slides="):
+            ignored_slides.update(parse_ignored_slides(arg.split("=", 1)[1]))
+            i += 1
+        else:
+            positional.append(arg)
+            i += 1
+
+    if len(positional) != 2:
         print(
-            f"Usage: python {script_name} <source_pptx> <gemini_api_key> [start_slide_no] [--mock]",
+            f"Usage: python {script_name} <source_pptx> <gemini_api_key> "
+            f"[--start-slide N] [--ignore-slides 1,2,...] [--mock]",
             file=sys.stderr,
         )
         sys.exit(2)
@@ -87,26 +141,8 @@ def parse_cli_args(argv: list[str]) -> tuple[str, Path, str, int, bool]:
         print("Error: gemini_api_key must not be empty.", file=sys.stderr)
         sys.exit(2)
 
-    start_slide_no = 1
-    if len(positional) == 3:
-        try:
-            start_slide_no = int(positional[2])
-            if start_slide_no < 1:
-                raise ValueError("start_slide_no must be >= 1")
-        except ValueError as exc:
-            print(f"Error: invalid start_slide_no '{positional[2]}': {exc}", file=sys.stderr)
-            sys.exit(2)
-
-    return script_name, source_pptx, api_key, start_slide_no, mock_mode
-
-
-def parse_ignored_slides(raw: str) -> set[int]:
-    ignored: set[int] = set()
-    for part in raw.split(","):
-        part = part.strip()
-        if part.isdigit() and int(part) >= 1:
-            ignored.add(int(part))
-    return ignored
+    final_start_slide = start_slide_no if start_slide_no is not None else 1
+    return script_name, source_pptx, api_key, final_start_slide, mock_mode, ignored_slides
 
 
 def extract_prompt_from_text(text: str) -> Optional[str]:
@@ -162,14 +198,16 @@ def detect_vraag_number(slide) -> Optional[int]:
     return None
 
 
-def scan_question_pairs(prs: Presentation, cache_dir: Path) -> list[QuestionPair]:
+def scan_question_pairs(
+    prs: Presentation, cache_dir: Path, ignored_slides: Optional[set[int]] = None
+) -> list[QuestionPair]:
     """
     Scan slides sequentially, skipping non-question/text slides (such as title or text/divider
-    slides without an 'Image Prompt:', or any explicitly ignored slide numbers via IGNORE_SLIDES).
+    slides without an 'Image Prompt:', or any slide numbers passed via --ignore-slides).
     Any non-question or skipped slide breaks pairing so slides on either side are never merged.
     Pairs up to two consecutive slides sharing the same 'Image Prompt:'.
     """
-    ignored_slides = parse_ignored_slides(os.environ.get("IGNORE_SLIDES", ""))
+    ignored_set = ignored_slides or set()
     pairs: list[QuestionPair] = []
     auto_seq = 0
     current_pair: Optional[QuestionPair] = None
@@ -177,7 +215,7 @@ def scan_question_pairs(prs: Presentation, cache_dir: Path) -> list[QuestionPair
     for idx_0, slide in enumerate(prs.slides):
         slide_no = idx_0 + 1
 
-        if slide_no in ignored_slides:
+        if slide_no in ignored_set:
             current_pair = None
             continue
 
@@ -397,11 +435,15 @@ def select_starting_pairs(pairs: list[QuestionPair], start_slide_no: int) -> lis
 
 
 def print_resume_command(script_name: str, source_pptx: Path, next_slide_no: int) -> None:
-    print(f"Resume with: python {script_name} {source_pptx} <NEW_GEMINI_API_KEY> {next_slide_no}")
+    print(
+        f"Resume with: python {script_name} {source_pptx} <NEW_GEMINI_API_KEY> --start-slide {next_slide_no}"
+    )
 
 
 def main() -> None:
-    script_name, source_pptx, api_key, start_slide_no, mock_mode = parse_cli_args(sys.argv)
+    script_name, source_pptx, api_key, start_slide_no, mock_mode, ignored_slides = parse_cli_args(
+        sys.argv
+    )
 
     if not source_pptx.is_file():
         print(f"Error: source presentation not found: {source_pptx}", file=sys.stderr)
@@ -414,7 +456,7 @@ def main() -> None:
     working_source = output_pptx if output_pptx.is_file() else source_pptx
     prs = Presentation(str(working_source))
 
-    all_pairs = scan_question_pairs(prs, cache_dir)
+    all_pairs = scan_question_pairs(prs, cache_dir, ignored_slides)
     target_pairs = select_starting_pairs(all_pairs, start_slide_no)
 
     client = None if mock_mode else genai.Client(api_key=api_key)
@@ -427,10 +469,12 @@ def main() -> None:
     halt_reason: Optional[str] = None
     next_or_failed_slide: Optional[int] = None
 
+    ignored_str = ", ".join(str(n) for n in sorted(ignored_slides)) if ignored_slides else "none"
     print(
         f"Loaded '{working_source.name}' ({len(prs.slides)} slides). "
         f"Output: '{output_pptx.name}' | Cache: '{cache_dir}/' | "
-        f"Detected pairs: {len(all_pairs)} | Start slide: {start_slide_no}"
+        f"Detected pairs: {len(all_pairs)} | Start slide: {start_slide_no} | "
+        f"Ignored slides: [{ignored_str}]"
         f"{' | MODE: MOCK' if mock_mode else ''}"
     )
 
@@ -481,7 +525,10 @@ def main() -> None:
         halt_reason = f"Fatal error: {exc}"
         print(f"\n[HALTED] {halt_reason}", file=sys.stderr)
         print(f"Last slide updated in this run: {last_updated_slide}")
-        resume_slide = last_updated_slide + 1 if last_updated_slide is not None else start_slide_no
+        resume_slide = (
+            last_updated_slide + 1 if last_updated_slide is not None else start_slide_no
+        )
+        next_or_failed_slide = resume_slide
         print_resume_command(script_name, source_pptx, resume_slide)
 
     processed_count = (
