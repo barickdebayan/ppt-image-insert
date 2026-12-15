@@ -35,6 +35,8 @@ PACING_DELAY_SEC = 2.0
 MAX_TRANSIENT_RETRIES = 3
 INITIAL_BACKOFF_SEC = 2.0
 
+NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+
 IMAGE_PROMPT_RE = re.compile(r"Image\s*Prompt\s*:\s*(.*)", re.IGNORECASE | re.DOTALL)
 VRAAG_RE = re.compile(r"\bVraag\s+(\d+)\b", re.IGNORECASE)
 
@@ -147,22 +149,110 @@ def parse_cli_args(argv: list[str]) -> tuple[str, Path, str, int, bool, set[int]
     return script_name, source_pptx, api_key, final_start_slide, mock_mode, ignored_slides
 
 
+def get_group_transform(group_shape) -> tuple[int, int, int, int, float, float]:
+    """Return (grp_left, grp_top, ch_left, ch_top, scale_x, scale_y) in EMUs."""
+    grp_sp_pr = getattr(group_shape._element, "grpSpPr", None)
+    off = grp_sp_pr.find(f"{{{NS_A}}}xfrm/{{{NS_A}}}off") if grp_sp_pr is not None else None
+    ext = grp_sp_pr.find(f"{{{NS_A}}}xfrm/{{{NS_A}}}ext") if grp_sp_pr is not None else None
+    ch_off = grp_sp_pr.find(f"{{{NS_A}}}xfrm/{{{NS_A}}}chOff") if grp_sp_pr is not None else None
+    ch_ext = grp_sp_pr.find(f"{{{NS_A}}}xfrm/{{{NS_A}}}chExt") if grp_sp_pr is not None else None
+
+    grp_left = (
+        int(off.get("x"))
+        if off is not None and off.get("x") is not None
+        else int(group_shape.left)
+    )
+    grp_top = (
+        int(off.get("y"))
+        if off is not None and off.get("y") is not None
+        else int(group_shape.top)
+    )
+    grp_w = (
+        int(ext.get("cx"))
+        if ext is not None and ext.get("cx") is not None
+        else int(group_shape.width)
+    )
+    grp_h = (
+        int(ext.get("cy"))
+        if ext is not None and ext.get("cy") is not None
+        else int(group_shape.height)
+    )
+
+    ch_left = (
+        int(ch_off.get("x"))
+        if ch_off is not None and ch_off.get("x") is not None
+        else grp_left
+    )
+    ch_top = (
+        int(ch_off.get("y"))
+        if ch_off is not None and ch_off.get("y") is not None
+        else grp_top
+    )
+    ch_w = (
+        int(ch_ext.get("cx"))
+        if ch_ext is not None and ch_ext.get("cx") is not None
+        else grp_w
+    )
+    ch_h = (
+        int(ch_ext.get("cy"))
+        if ch_ext is not None and ch_ext.get("cy") is not None
+        else grp_h
+    )
+
+    scale_x = (grp_w / ch_w) if ch_w else 1.0
+    scale_y = (grp_h / ch_h) if ch_h else 1.0
+    return grp_left, grp_top, ch_left, ch_top, scale_x, scale_y
+
+
+def iter_group_children(
+    group_shape,
+    grp_left: int,
+    grp_top: int,
+    ch_left: int,
+    ch_top: int,
+    scale_x: float,
+    scale_y: float,
+):
+    """Yield (child_shape, left, top, width, height) in slide-level EMUs."""
+    for child in group_shape.shapes:
+        c_left = int(round(grp_left + (int(child.left) - ch_left) * scale_x))
+        c_top = int(round(grp_top + (int(child.top) - ch_top) * scale_y))
+        c_w = int(round(int(child.width) * scale_x))
+        c_h = int(round(int(child.height) * scale_y))
+
+        if child.shape_type == MSO_SHAPE_TYPE.GROUP:
+            n_gl, n_gt, n_cl, n_ct, n_sx, n_sy = get_group_transform(child)
+            mapped_gl = int(round(grp_left + (n_gl - ch_left) * scale_x))
+            mapped_gt = int(round(grp_top + (n_gt - ch_top) * scale_y))
+            yield from iter_group_children(
+                child,
+                mapped_gl,
+                mapped_gt,
+                n_cl,
+                n_ct,
+                scale_x * n_sx,
+                scale_y * n_sy,
+            )
+        else:
+            yield child, c_left, c_top, c_w, c_h
+
+
 def iter_all_shapes(shapes):
-    """Yield (shape, top_level_shape_index) across top-level and grouped shapes."""
+    """Yield (shape, top_level_shape_index, left, top, width, height) in slide-level EMUs."""
     for top_idx, shape in enumerate(shapes):
         if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
-            for child in iter_group_children(shape):
-                yield child, top_idx
+            gl, gt, cl, ct, sx, sy = get_group_transform(shape)
+            for child, l, t, w, h in iter_group_children(shape, gl, gt, cl, ct, sx, sy):
+                yield child, top_idx, l, t, w, h
         else:
-            yield shape, top_idx
-
-
-def iter_group_children(group_shape):
-    for child in group_shape.shapes:
-        if child.shape_type == MSO_SHAPE_TYPE.GROUP:
-            yield from iter_group_children(child)
-        else:
-            yield child
+            yield (
+                shape,
+                top_idx,
+                int(shape.left),
+                int(shape.top),
+                int(shape.width),
+                int(shape.height),
+            )
 
 
 def extract_prompt_from_text(text: str) -> Optional[str]:
@@ -175,7 +265,7 @@ def extract_prompt_from_text(text: str) -> Optional[str]:
 
 def find_slide_prompt_target(slide, slide_idx_1based: int) -> Optional[tuple[str, SlideTarget]]:
     """Return (prompt_text, SlideTarget) for the first shape (including grouped) with 'Image Prompt:'."""
-    for shape, top_idx in iter_all_shapes(slide.shapes):
+    for shape, top_idx, left, top, width, height in iter_all_shapes(slide.shapes):
         if shape.has_text_frame:
             prompt = extract_prompt_from_text(shape.text_frame.text)
             if prompt:
@@ -183,10 +273,10 @@ def find_slide_prompt_target(slide, slide_idx_1based: int) -> Optional[tuple[str
                     slide_index_1based=slide_idx_1based,
                     prompt_shape=shape,
                     top_level_shape_index=top_idx,
-                    left=int(shape.left),
-                    top=int(shape.top),
-                    width=int(shape.width),
-                    height=int(shape.height),
+                    left=left,
+                    top=top,
+                    width=width,
+                    height=height,
                 )
         if shape.has_table:
             for row in shape.table.rows:
@@ -197,16 +287,16 @@ def find_slide_prompt_target(slide, slide_idx_1based: int) -> Optional[tuple[str
                             slide_index_1based=slide_idx_1based,
                             prompt_shape=shape,
                             top_level_shape_index=top_idx,
-                            left=int(shape.left),
-                            top=int(shape.top),
-                            width=int(shape.width),
-                            height=int(shape.height),
+                            left=left,
+                            top=top,
+                            width=width,
+                            height=height,
                         )
     return None
 
 
 def detect_vraag_number(slide) -> Optional[int]:
-    for shape, _ in iter_all_shapes(slide.shapes):
+    for shape, _, _, _, _, _ in iter_all_shapes(slide.shapes):
         if shape.has_text_frame:
             match = VRAAG_RE.search(shape.text_frame.text)
             if match:
