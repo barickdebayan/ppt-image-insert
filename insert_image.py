@@ -33,9 +33,7 @@ from pptx.util import Emu
 # Configurable settings
 # ---------------------------------------------------------------------------
 CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"
-IMAGE_WIDTH = 1024
-IMAGE_HEIGHT = 768  # Exact 4:3 aspect ratio
-FLUX_STEPS = 4  # Optimal for flux-1-schnell (fast & low neuron cost)
+FLUX_STEPS = 4  # Optimal default for flux-1-schnell (max 8)
 PACING_DELAY_SEC = 1.5
 MAX_TRANSIENT_RETRIES = 3
 INITIAL_BACKOFF_SEC = 2.0
@@ -471,14 +469,12 @@ def generate_mock_image(label: str, out_path: Path) -> None:
 def generate_image_cloudflare(
     account_id: str, api_token: str, prompt: str, out_path: Path
 ) -> None:
-    """Call Cloudflare Workers AI REST API to generate a 4:3 image."""
+    """Call Cloudflare Workers AI REST API to generate an image."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{CF_IMAGE_MODEL}"
     payload = json.dumps(
         {
             "prompt": prompt,
-            "width": IMAGE_WIDTH,
-            "height": IMAGE_HEIGHT,
             "steps": FLUX_STEPS,
         }
     ).encode("utf-8")
