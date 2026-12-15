@@ -2,7 +2,7 @@
 Sequential Gemini image generator and non-destructive slide inserter for .pptx decks.
 
 Usage:
-    python insert_image.py <source_pptx> <gemini_api_key> [start_slide_no]
+    python insert_image.py <source_pptx> <gemini_api_key> [start_slide_no] [--mock]
 
 Example:
     python insert_image.py KNM_Wonen.pptx abcxyz 21
@@ -21,13 +21,10 @@ from typing import Optional
 
 from google import genai
 from google.genai import types
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 from pptx import Presentation
 from pptx.util import Emu
 
-# ---------------------------------------------------------------------------
-# Configurable settings (no API keys or deck filenames hardcoded)
-# ---------------------------------------------------------------------------
 IMAGE_MODEL = "gemini-2.5-flash-image"
 ASPECT_RATIO = "4:3"
 PACING_DELAY_SEC = 2.0
@@ -69,32 +66,35 @@ class QuestionPair:
         return max(t.slide_index_1based for t in self.targets)
 
 
-def parse_cli_args(argv: list[str]) -> tuple[str, Path, str, int]:
+def parse_cli_args(argv: list[str]) -> tuple[str, Path, str, int, bool]:
     script_name = Path(argv[0]).name if argv else "insert_image.py"
-    if len(argv) not in (3, 4):
+    mock_mode = "--mock" in argv
+    positional = [arg for arg in argv[1:] if arg != "--mock"]
+
+    if len(positional) not in (2, 3):
         print(
-            f"Usage: python {script_name} <source_pptx> <gemini_api_key> [start_slide_no]",
+            f"Usage: python {script_name} <source_pptx> <gemini_api_key> [start_slide_no] [--mock]",
             file=sys.stderr,
         )
         sys.exit(2)
 
-    source_pptx = Path(argv[1])
-    api_key = argv[2].strip()
-    if not api_key:
+    source_pptx = Path(positional[0])
+    api_key = positional[1].strip()
+    if not api_key and not mock_mode:
         print("Error: gemini_api_key must not be empty.", file=sys.stderr)
         sys.exit(2)
 
     start_slide_no = 1
-    if len(argv) == 4:
+    if len(positional) == 3:
         try:
-            start_slide_no = int(argv[3])
+            start_slide_no = int(positional[2])
             if start_slide_no < 1:
                 raise ValueError("start_slide_no must be >= 1")
         except ValueError as exc:
-            print(f"Error: invalid start_slide_no '{argv[3]}': {exc}", file=sys.stderr)
+            print(f"Error: invalid start_slide_no '{positional[2]}': {exc}", file=sys.stderr)
             sys.exit(2)
 
-    return script_name, source_pptx, api_key, start_slide_no
+    return script_name, source_pptx, api_key, start_slide_no, mock_mode
 
 
 def extract_prompt_from_text(text: str) -> Optional[str]:
@@ -106,7 +106,6 @@ def extract_prompt_from_text(text: str) -> Optional[str]:
 
 
 def find_slide_prompt_target(slide, slide_idx_1based: int) -> Optional[tuple[str, SlideTarget]]:
-    """Return (prompt_text, SlideTarget) for the first shape containing 'Image Prompt:'."""
     for shape_idx, shape in enumerate(slide.shapes):
         if shape.has_text_frame:
             prompt = extract_prompt_from_text(shape.text_frame.text)
@@ -145,10 +144,6 @@ def detect_vraag_number(slide) -> Optional[int]:
 
 
 def scan_question_pairs(prs: Presentation, cache_dir: Path) -> list[QuestionPair]:
-    """
-    Scan slides in order and group consecutive slides sharing the same 'Image Prompt:'
-    (up to two consecutive slides per question pair: e.g., question + antwoord/uitleg).
-    """
     pairs: list[QuestionPair] = []
     auto_seq = 0
     current_pair: Optional[QuestionPair] = None
@@ -164,7 +159,6 @@ def scan_question_pairs(prs: Presentation, cache_dir: Path) -> list[QuestionPair
 
         prompt_text, target = found
 
-        # Group with previous slide only if consecutive and sharing the exact same Image Prompt:
         can_join_previous = (
             current_pair is not None
             and len(current_pair.targets) < 2
@@ -216,8 +210,18 @@ def is_transient_error(exc: Exception) -> bool:
     )
 
 
+def generate_mock_image(label: str, out_path: Path) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("RGB", (800, 600), color=(232, 240, 254))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([20, 20, 780, 580], outline=(25, 103, 210), width=6)
+    draw.text((60, 270), f"MOCK 4:3 - {label}", fill=(23, 23, 23))
+    temp_path = out_path.with_suffix(".tmp.png")
+    img.save(temp_path, format="PNG")
+    os.replace(temp_path, out_path)
+
+
 def generate_image_once(client: genai.Client, prompt: str, out_path: Path) -> None:
-    """Call Gemini image generation with exponential backoff on transient errors."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     backoff = INITIAL_BACKOFF_SEC
 
@@ -274,7 +278,6 @@ def generate_image_once(client: genai.Client, prompt: str, out_path: Path) -> No
 def compute_fitted_box(
     img_path: Path, box_left: int, box_top: int, box_width: int, box_height: int
 ) -> tuple[int, int, int, int]:
-    """Fit image inside target bounding box while preserving its aspect ratio (no distortion)."""
     with Image.open(img_path) as im:
         img_w, img_h = im.size
 
@@ -297,7 +300,6 @@ def compute_fitted_box(
 
 
 def remove_or_clear_prompt_shape(slide, shape_idx: int) -> None:
-    """Remove the prompt shape cleanly from the slide XML tree without touching other shapes."""
     if shape_idx < 0 or shape_idx >= len(slide.shapes):
         return
     shape = slide.shapes[shape_idx]
@@ -310,20 +312,17 @@ def remove_or_clear_prompt_shape(slide, shape_idx: int) -> None:
 
 
 def insert_image_into_slide(slide, img_path: Path, target: SlideTarget) -> None:
-    """Insert image inside target bounds preserving aspect ratio and z-order, then remove prompt shape."""
     x, y, w, h = compute_fitted_box(
         img_path, target.left, target.top, target.width, target.height
     )
     pic = slide.shapes.add_picture(str(img_path), Emu(x), Emu(y), width=Emu(w), height=Emu(h))
 
-    # Move newly added picture element to the original prompt shape's z-order slot
     sp_tree = slide.shapes._spTree
     pic_el = pic._element
     sp_tree.remove(pic_el)
     insert_pos = min(max(target.prompt_shape_index, 0), len(sp_tree))
     sp_tree.insert(insert_pos, pic_el)
 
-    # Re-locate prompt shape by index after inserting picture (index shifts by +1 if inserted before it)
     adjusted_prompt_idx = (
         target.prompt_shape_index + 1
         if insert_pos <= target.prompt_shape_index
@@ -339,22 +338,15 @@ def save_presentation_safely(prs: Presentation, output_path: Path) -> None:
 
 
 def select_starting_pairs(pairs: list[QuestionPair], start_slide_no: int) -> list[QuestionPair]:
-    """Start at the question pair containing or starting at start_slide_no."""
-    selected: list[QuestionPair] = []
-    for pair in pairs:
-        if pair.end_slide >= start_slide_no:
-            selected.append(pair)
-    return selected
+    return [pair for pair in pairs if pair.end_slide >= start_slide_no]
 
 
-def print_resume_command(
-    script_name: str, source_pptx: Path, next_slide_no: int
-) -> None:
+def print_resume_command(script_name: str, source_pptx: Path, next_slide_no: int) -> None:
     print(f"Resume with: python {script_name} {source_pptx} <NEW_GEMINI_API_KEY> {next_slide_no}")
 
 
 def main() -> None:
-    script_name, source_pptx, api_key, start_slide_no = parse_cli_args(sys.argv)
+    script_name, source_pptx, api_key, start_slide_no, mock_mode = parse_cli_args(sys.argv)
 
     if not source_pptx.is_file():
         print(f"Error: source presentation not found: {source_pptx}", file=sys.stderr)
@@ -370,7 +362,7 @@ def main() -> None:
     all_pairs = scan_question_pairs(prs, cache_dir)
     target_pairs = select_starting_pairs(all_pairs, start_slide_no)
 
-    client = genai.Client(api_key=api_key)
+    client = None if mock_mode else genai.Client(api_key=api_key)
 
     last_updated_slide: Optional[int] = None
     images_generated_this_run = 0
@@ -383,6 +375,7 @@ def main() -> None:
     print(
         f"Loaded '{working_source.name}' ({len(prs.slides)} slides). "
         f"Output: '{output_pptx.name}' | Cache: '{cache_dir}/' | Start slide: {start_slide_no}"
+        f"{' | MODE: MOCK' if mock_mode else ''}"
     )
 
     try:
@@ -390,15 +383,17 @@ def main() -> None:
             slide_list_str = ", ".join(str(t.slide_index_1based) for t in pair.targets)
             print(f"\n[{pair.label}] Slides [{slide_list_str}] -> cache '{pair.cache_path.name}'")
 
-            # Step 1: Reuse valid cached image or generate once sequentially
             if is_valid_cached_image(pair.cache_path):
                 cached_images_reused += 1
                 print(f"  Image status: CACHED ('{pair.cache_path}')")
             else:
-                if api_calls_made > 0 and PACING_DELAY_SEC > 0:
+                if not mock_mode and api_calls_made > 0 and PACING_DELAY_SEC > 0:
                     time.sleep(PACING_DELAY_SEC)
                 try:
-                    generate_image_once(client, pair.prompt_text, pair.cache_path)
+                    if mock_mode:
+                        generate_mock_image(pair.label, pair.cache_path)
+                    else:
+                        generate_image_once(client, pair.prompt_text, pair.cache_path)
                 except QuotaExhaustedError as q_err:
                     halt_reason = f"Quota / rate-limit reached: {q_err}"
                     next_or_failed_slide = pair.start_slide
@@ -407,7 +402,6 @@ def main() -> None:
                 images_generated_this_run += 1
                 print(f"  Image status: GENERATED ('{pair.cache_path}')")
 
-            # Step 2: Insert same generated/cached image onto each target slide (question + antwoord/uitleg)
             inserted_slides: list[int] = []
             for target in pair.targets:
                 slide_obj = prs.slides[target.slide_index_1based - 1]
@@ -416,7 +410,6 @@ def main() -> None:
                 last_updated_slide = target.slide_index_1based
                 slides_updated_count += 1
 
-            # Step 3: Checkpoint deck only after both image and slide insertion succeed
             save_presentation_safely(prs, output_pptx)
             print(f"  Inserted into slides: {inserted_slides} (saved -> '{output_pptx.name}')")
 
@@ -435,7 +428,6 @@ def main() -> None:
         resume_slide = last_updated_slide + 1 if last_updated_slide is not None else start_slide_no
         print_resume_command(script_name, source_pptx, resume_slide)
 
-    # Final summary
     processed_count = (
         len(target_pairs)
         if halt_reason is None
