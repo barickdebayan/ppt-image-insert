@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       source_pptx:
-        description: "Source PPTX filename in repo root (e.g., KNM_Wonen.pptx)"
+        description: "Source PPTX filename in repo root (e.g., KNM_Werk_en_Inkomen.pptx)"
         required: true
-        default: "KNM_Wonen.pptx"
+        default: "KNM_Werk_en_Inkomen.pptx"
         type: string
       start_slide_no:
         description: "1-based starting slide number (default: 1)"
@@ -14,7 +14,7 @@ on:
         default: "1"
         type: string
       ignore_slides:
-        description: "Optional comma-separated 1-based slides to ignore (up to ~12, e.g., 1,2,45)"
+        description: "Optional comma-separated 1-based slides to ignore (e.g., 1,2,19,36)"
         required: false
         default: ""
         type: string
@@ -61,6 +61,39 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+
+      - name: Debug slide 3 shapes (temporary)
+        env:
+          PPTX_FILE: ${{ inputs.source_pptx }}
+        run: |
+          python - <<'EOF'
+          import os
+          from pptx import Presentation
+          from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+          def iter_group_children(group_shape):
+              for child in group_shape.shapes:
+                  if child.shape_type == MSO_SHAPE_TYPE.GROUP:
+                      yield from iter_group_children(child)
+                  else:
+                      yield child
+
+          def iter_all_shapes(shapes):
+              for top_idx, shape in enumerate(shapes):
+                  if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+                      for child in iter_group_children(shape):
+                          yield child, top_idx
+                  else:
+                      yield shape, top_idx
+
+          prs = Presentation(os.environ["PPTX_FILE"])
+          s3 = prs.slides[2]
+          print("Slide 3 top-level count:", len(s3.shapes))
+          for sh, top_idx in iter_all_shapes(s3.shapes):
+              txt = sh.text_frame.text if getattr(sh, "has_text_frame", False) else ""
+              if "prompt" in txt.lower() or "vraag" in txt.lower():
+                  print("  iter_all_shapes match:", top_idx, type(sh), repr(txt[:80]))
+          EOF
 
       - name: Run insert_image.py
         id: run_inserter
