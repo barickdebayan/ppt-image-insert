@@ -41,8 +41,6 @@ In your GitHub repository, go to **Settings -> Secrets and variables -> Actions 
 - `CF_API_TOKEN` — Primary Cloudflare API Token
 - `CF_ACCOUNT_ID_2` *(optional)* — Second Cloudflare Account ID
 - `CF_API_TOKEN_2` *(optional)* — Second Cloudflare API Token
-- `CF_ACCOUNT_ID_3` *(optional)* — Third Cloudflare Account ID
-- `CF_API_TOKEN_3` *(optional)* — Third Cloudflare API Token
 
 ---
 
