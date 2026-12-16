@@ -7,6 +7,14 @@ Usage:
 Optional extra Cloudflare accounts via environment variables (used automatically on daily quota exhaustion):
     CF_ACCOUNT_ID_2 + CF_API_TOKEN_2
     CF_ACCOUNT_ID_3 + CF_API_TOKEN_3
+
+Optional model override (set by the workflow's "image_model" input):
+    CF_IMAGE_MODEL=@cf/black-forest-labs/flux-2-klein-4b          (default: Flux family, native 3:2)
+    CF_IMAGE_MODEL=@cf/bytedance/stable-diffusion-xl-lightning    (native 3:2, softer)
+    CF_IMAGE_MODEL=@cf/black-forest-labs/flux-1-schnell           (square only -> cropped to 3:2)
+
+Images are generated at 3:2 (1152x768) and each "Image Prompt" slot (the whole group:
+white box + prompt text) is replaced by the picture, cropped (never stretched) to fill it.
 """
 
 from __future__ import annotations
@@ -32,8 +40,22 @@ from pptx.util import Emu
 # ---------------------------------------------------------------------------
 # Configurable settings
 # ---------------------------------------------------------------------------
-CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"
-FLUX_STEPS = 4  # Optimal default for flux-1-schnell (max 8)
+DEFAULT_IMAGE_MODEL = "@cf/black-forest-labs/flux-2-klein-4b"
+CF_IMAGE_MODEL = os.environ.get("CF_IMAGE_MODEL", "").strip() or DEFAULT_IMAGE_MODEL
+
+# Target image shape: exact 3:2 landscape (both sides are multiples of 64).
+TARGET_WIDTH = 1152
+TARGET_HEIGHT = 768
+TARGET_RATIO = TARGET_WIDTH / TARGET_HEIGHT
+
+FLUX_STEPS = 4  # flux-1-schnell (max 8). Flux has NO width/height input: always square.
+SDXL_STEPS = 8  # SDXL-Lightning num_steps (Cloudflare max 20)
+NEGATIVE_PROMPT = "text, letters, words, watermark, logo, caption, deformed, blurry, low quality"
+
+# How the picture fills the slot: "cover" = fill + crop overflow, "contain" = fit whole image.
+FIT_MODE = "cover"
+# A group bigger than this share of the slide is treated as layout, not an image slot.
+SLOT_MAX_SLIDE_FRACTION = 0.6
 PACING_DELAY_SEC = 1.5
 MAX_TRANSIENT_RETRIES = 3
 INITIAL_BACKOFF_SEC = 2.0
@@ -57,6 +79,8 @@ class SlideTarget:
     top: int
     width: int
     height: int
+    # Slide-level XML elements to delete (group, or text box + white box) when inserting.
+    remove_elements: list = field(default_factory=list)
 
 
 @dataclass
@@ -304,35 +328,94 @@ def extract_prompt_from_text(text: str) -> Optional[str]:
     return cleaned if cleaned else None
 
 
-def find_slide_prompt_target(slide, slide_idx_1based: int) -> Optional[tuple[str, SlideTarget]]:
+def _bounds(shape) -> Optional[tuple[int, int, int, int]]:
+    try:
+        return int(shape.left), int(shape.top), int(shape.width), int(shape.height)
+    except (TypeError, ValueError):
+        return None
+
+
+def _contains(outer: tuple, inner: tuple, tol: int = 25400) -> bool:
+    ol, ot, ow, oh = outer
+    il, it, iw, ih = inner
+    return (
+        ol - tol <= il and ot - tol <= it
+        and ol + ow + tol >= il + iw and ot + oh + tol >= it + ih
+    )
+
+
+def resolve_image_slot(prs, slide, prompt_shape, top_idx: int, bounds: tuple):
+    """Return (elements_to_remove, (left, top, width, height)) for the whole image slot.
+
+    * Prompt inside a group (e.g. "Group 15" = white box + prompt text): the WHOLE group
+      is replaced and the picture takes the group's bounds.
+    * Ungrouped prompt: the text box plus the smallest empty shape that fully contains it
+      (the white box) are replaced. Without such a box, only the text box is replaced.
+    """
+    slide_area = int(prs.slide_width) * int(prs.slide_height)
+    top_shapes = list(slide.shapes)
+    top_shape = top_shapes[top_idx]
+
+    if top_shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+        gb = _bounds(top_shape)
+        if gb and gb[2] * gb[3] <= SLOT_MAX_SLIDE_FRACTION * slide_area:
+            return [top_shape._element], gb
+        print(f"  [warn] slide {top_idx}: prompt sits in a very large group; replacing only the prompt box")
+        return [prompt_shape._element], bounds
+
+    elements = [top_shape._element]
+    box = bounds
+    best, best_area = None, None
+    for other in top_shapes:
+        if other._element is top_shape._element:
+            continue
+        if other.shape_type == MSO_SHAPE_TYPE.PICTURE:
+            continue
+        if other.has_text_frame and other.text_frame.text.strip():
+            continue
+        if getattr(other, "has_table", False) or getattr(other, "has_chart", False):
+            continue
+        ob = _bounds(other)
+        if not ob or ob[2] <= 0 or ob[3] <= 0:
+            continue
+        area = ob[2] * ob[3]
+        if area > SLOT_MAX_SLIDE_FRACTION * slide_area or not _contains(ob, bounds):
+            continue
+        if best is None or area < best_area:
+            best, best_area, box = other, area, ob
+    if best is not None:
+        elements.append(best._element)
+    return elements, box
+
+
+def find_slide_prompt_target(prs, slide, slide_idx_1based: int) -> Optional[tuple[str, SlideTarget]]:
     """Return (prompt_text, SlideTarget) for the first shape (including grouped) with 'Image Prompt:'."""
     for shape, top_idx, left, top, width, height in iter_all_shapes(slide.shapes):
+        prompt = None
         if shape.has_text_frame:
             prompt = extract_prompt_from_text(shape.text_frame.text)
-            if prompt:
-                return prompt, SlideTarget(
-                    slide_index_1based=slide_idx_1based,
-                    prompt_shape=shape,
-                    top_level_shape_index=top_idx,
-                    left=left,
-                    top=top,
-                    width=width,
-                    height=height,
-                )
-        if shape.has_table:
+        if not prompt and shape.has_table:
             for row in shape.table.rows:
                 for cell in row.cells:
                     prompt = extract_prompt_from_text(cell.text)
                     if prompt:
-                        return prompt, SlideTarget(
-                            slide_index_1based=slide_idx_1based,
-                            prompt_shape=shape,
-                            top_level_shape_index=top_idx,
-                            left=left,
-                            top=top,
-                            width=width,
-                            height=height,
-                        )
+                        break
+                if prompt:
+                    break
+        if prompt:
+            elements, (s_left, s_top, s_w, s_h) = resolve_image_slot(
+                prs, slide, shape, top_idx, (left, top, width, height)
+            )
+            return prompt, SlideTarget(
+                slide_index_1based=slide_idx_1based,
+                prompt_shape=shape,
+                top_level_shape_index=top_idx,
+                left=s_left,
+                top=s_top,
+                width=s_w,
+                height=s_h,
+                remove_elements=elements,
+            )
     return None
 
 
@@ -372,7 +455,7 @@ def scan_question_pairs(
             current_pair = None
             continue
 
-        found = find_slide_prompt_target(slide, slide_no)
+        found = find_slide_prompt_target(prs, slide, slide_no)
         if found is None:
             current_pair = None
             continue
@@ -396,12 +479,12 @@ def scan_question_pairs(
             if current_pair.vraag_num is None and vraag_num is not None:
                 current_pair.vraag_num = vraag_num
                 current_pair.label = f"Vraag {vraag_num}"
-                current_pair.cache_path = cache_dir / f"vraag_{vraag_num:03d}.png"
+                current_pair.cache_path = cache_dir / cache_filename(vraag_num)
             current_pair.targets.append(target)
         else:
             auto_seq += 1
             num = vraag_num if vraag_num is not None else auto_seq
-            filename = f"vraag_{num:03d}.png"
+            filename = cache_filename(num)
             label = f"Vraag {num}" if vraag_num is not None else f"Item {auto_seq}"
             current_pair = QuestionPair(
                 vraag_num=num,
@@ -413,6 +496,11 @@ def scan_question_pairs(
             pairs.append(current_pair)
 
     return pairs
+
+
+def cache_filename(num: int) -> str:
+    """Aspect-tagged name so earlier square (1:1) caches are never reused."""
+    return f"vraag_{num:03d}_{TARGET_WIDTH}x{TARGET_HEIGHT}.png"
 
 
 def is_valid_cached_image(path: Path) -> bool:
@@ -456,14 +544,85 @@ def is_transient_error(status_code: Optional[int], message: str) -> bool:
 
 def generate_mock_image(label: str, out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    img = Image.new("RGB", (800, 600), color=(210, 227, 252))
+    img = Image.new("RGB", (TARGET_WIDTH, TARGET_HEIGHT), color=(210, 227, 252))
     draw = ImageDraw.Draw(img)
-    draw.rectangle([16, 16, 784, 584], outline=(25, 103, 210), width=10)
-    draw.rectangle([40, 210, 760, 390], fill=(25, 103, 210))
-    draw.text((70, 285), f"MOCK 4:3 - {label}", fill=(255, 255, 255))
+    draw.rectangle([16, 16, TARGET_WIDTH - 16, TARGET_HEIGHT - 16], outline=(25, 103, 210), width=10)
+    draw.rectangle([40, TARGET_HEIGHT // 2 - 90, TARGET_WIDTH - 40, TARGET_HEIGHT // 2 + 90], fill=(25, 103, 210))
+    draw.text((70, TARGET_HEIGHT // 2 - 5), f"MOCK 3:2 - {label}", fill=(255, 255, 255))
     temp_path = out_path.with_suffix(".tmp.png")
     img.save(temp_path, format="PNG")
     os.replace(temp_path, out_path)
+
+
+_RATIO_RE = re.compile(r"(?<![\d:])(?:1:1|3:2|2:3|4:3|3:4|16:9|9:16|21:9)(?![\d:])")
+_NO_TEXT_RE = re.compile(r",?\s*\bno\s+text(?:\s+in\s+the\s+image)?\b\.?", re.IGNORECASE)
+
+
+def clean_prompt_for_model(prompt: str) -> str:
+    """Drop aspect-ratio words (ignored by the model, size is set via width/height)
+    and the 'no text' phrase (negations backfire in diffusion prompts)."""
+    out = _RATIO_RE.sub("", prompt)
+    out = _NO_TEXT_RE.sub("", out)
+    out = re.sub(r"\s*,(\s*,)+", ",", out)
+    out = re.sub(r"\s+", " ", out).strip(" ,")
+    out = re.sub(r"\s+([.,])", r"\1", out)
+    return out if out.endswith((".", "!", "?")) else out + "."
+
+
+def model_kind() -> str:
+    name = CF_IMAGE_MODEL.lower()
+    if "flux-2" in name:
+        return "flux2"   # width/height supported, multipart/form-data request, fixed 4 steps (klein)
+    if "flux" in name:
+        return "flux1"   # flux-1-schnell: prompt/steps only, square output
+    return "sdxl"        # width/height + negative_prompt, JSON request
+
+
+def model_supports_size() -> bool:
+    return model_kind() != "flux1"
+
+
+def encode_multipart(fields: dict) -> tuple[bytes, str]:
+    """Minimal multipart/form-data encoder (FLUX.2 models on Workers AI require it)."""
+    boundary = "----cfboundary" + os.urandom(8).hex()
+    parts = []
+    for key, value in fields.items():
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'
+        )
+    parts.append(f"--{boundary}--\r\n")
+    return "".join(parts).encode("utf-8"), f"multipart/form-data; boundary={boundary}"
+
+
+def build_payload(prompt: str) -> dict:
+    cleaned = clean_prompt_for_model(prompt)
+    if model_kind() == "flux2":
+        return {"prompt": cleaned, "width": TARGET_WIDTH, "height": TARGET_HEIGHT}
+    if not model_supports_size():
+        # flux-1-schnell accepts only prompt/steps (output is square; cropped to 3:2 after).
+        return {"prompt": cleaned[:2048], "steps": FLUX_STEPS}
+    return {
+        "prompt": cleaned,
+        "negative_prompt": NEGATIVE_PROMPT,
+        "width": TARGET_WIDTH,
+        "height": TARGET_HEIGHT,
+        "num_steps": SDXL_STEPS,
+    }
+
+
+def crop_to_target_ratio(img: Image.Image) -> Image.Image:
+    """Center-crop (slightly top-biased, to keep faces) to exactly TARGET_RATIO if needed."""
+    w, h = img.size
+    ratio = w / h
+    if abs(ratio - TARGET_RATIO) < 0.01:
+        return img
+    if ratio < TARGET_RATIO:  # too tall (e.g. square) -> trim top/bottom
+        new_h = int(round(w / TARGET_RATIO))
+        top = int(round((h - new_h) * 0.4))
+        return img.crop((0, top, w, top + new_h))
+    new_w = int(round(h * TARGET_RATIO))  # too wide -> trim left/right
+    left = (w - new_w) // 2
+    return img.crop((left, 0, left + new_w, h))
 
 
 def generate_image_cloudflare(
@@ -472,12 +631,11 @@ def generate_image_cloudflare(
     """Call Cloudflare Workers AI REST API to generate an image."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{CF_IMAGE_MODEL}"
-    payload = json.dumps(
-        {
-            "prompt": prompt,
-            "steps": FLUX_STEPS,
-        }
-    ).encode("utf-8")
+    fields = build_payload(prompt)
+    if model_kind() == "flux2":
+        payload, content_type = encode_multipart(fields)
+    else:
+        payload, content_type = json.dumps(fields).encode("utf-8"), "application/json"
 
     backoff = INITIAL_BACKOFF_SEC
 
@@ -487,7 +645,7 @@ def generate_image_cloudflare(
             data=payload,
             headers={
                 "Authorization": f"Bearer {api_token}",
-                "Content-Type": "application/json",
+                "Content-Type": content_type,
                 "User-Agent": "KNM-Slide-Inserter/1.0",
             },
             method="POST",
@@ -517,6 +675,7 @@ def generate_image_cloudflare(
 
             with Image.open(io.BytesIO(image_bytes)) as pil_img:
                 normalized = ImageOps.exif_transpose(pil_img).convert("RGB")
+                normalized = crop_to_target_ratio(normalized)
                 temp_path = out_path.with_suffix(".tmp.png")
                 normalized.save(temp_path, format="PNG")
                 os.replace(temp_path, out_path)
@@ -558,48 +717,55 @@ def generate_image_cloudflare(
             raise
 
 
-def compute_fitted_box(
-    img_path: Path, box_left: int, box_top: int, box_width: int, box_height: int
-) -> tuple[int, int, int, int]:
-    """Fit image inside target bounding box while preserving its aspect ratio (no distortion)."""
+def apply_fit(pic, img_w: int, img_h: int, left: int, top: int, width: int, height: int) -> None:
+    """Position `pic` in the slot keeping the image's aspect ratio (never stretched)."""
+    img_ratio = img_w / img_h
+    box_ratio = width / height
+    if FIT_MODE == "contain":
+        if img_ratio > box_ratio:
+            w, h = width, int(round(width / img_ratio))
+        else:
+            w, h = int(round(height * img_ratio)), height
+        pic.left, pic.top = Emu(left + (width - w) // 2), Emu(top + (height - h) // 2)
+        pic.width, pic.height = Emu(w), Emu(h)
+        return
+    # cover: fill the whole slot, crop the overflow (PowerPoint crop, fully reversible)
+    pic.left, pic.top, pic.width, pic.height = Emu(left), Emu(top), Emu(width), Emu(height)
+    if img_ratio > box_ratio:  # image wider than slot -> trim left/right
+        trim = (1 - box_ratio / img_ratio) / 2
+        pic.crop_left = pic.crop_right = trim
+    elif img_ratio < box_ratio:  # image taller than slot -> trim top/bottom
+        trim = (1 - img_ratio / box_ratio) / 2
+        pic.crop_top = pic.crop_bottom = trim
+
+
+def insert_image_into_slide(slide, img_path: Path, target: SlideTarget, alt_text: str = "") -> None:
+    """Replace the whole image slot (prompt text + white box/group) with the picture."""
     with Image.open(img_path) as im:
         img_w, img_h = im.size
 
-    if img_w <= 0 or img_h <= 0 or box_width <= 0 or box_height <= 0:
-        return box_left, box_top, box_width, box_height
+    parent, index = None, None
+    for el in target.remove_elements:
+        par = el.getparent()
+        if par is None:
+            continue
+        if parent is None:
+            parent, index = par, par.index(el)
+        elif par is parent:
+            index = min(index, par.index(el))
+        par.remove(el)
 
-    img_ratio = img_w / img_h
-    box_ratio = box_width / box_height
+    pic = slide.shapes.add_picture(str(img_path), Emu(target.left), Emu(target.top),
+                                   width=Emu(target.width), height=Emu(target.height))
+    apply_fit(pic, img_w, img_h, target.left, target.top, target.width, target.height)
+    pic.name = "Generated Image"
+    if alt_text:
+        pic._element.nvPicPr.cNvPr.set("descr", alt_text)
 
-    if img_ratio > box_ratio:
-        fitted_w = box_width
-        fitted_h = int(round(box_width / img_ratio))
-    else:
-        fitted_h = box_height
-        fitted_w = int(round(box_height * img_ratio))
-
-    offset_x = box_left + (box_width - fitted_w) // 2
-    offset_y = box_top + (box_height - fitted_h) // 2
-    return offset_x, offset_y, fitted_w, fitted_h
-
-
-def remove_or_clear_prompt_shape(shape) -> None:
-    """Remove the prompt shape cleanly from its parent XML element without touching other shapes."""
-    sp_element = shape._element
-    parent = sp_element.getparent()
-    if parent is not None:
-        parent.remove(sp_element)
-    elif getattr(shape, "has_text_frame", False):
-        shape.text_frame.clear()
-
-
-def insert_image_into_slide(slide, img_path: Path, target: SlideTarget) -> None:
-    """Insert image inside target bounds preserving aspect ratio, then remove prompt shape."""
-    x, y, w, h = compute_fitted_box(
-        img_path, target.left, target.top, target.width, target.height
-    )
-    remove_or_clear_prompt_shape(target.prompt_shape)
-    slide.shapes.add_picture(str(img_path), Emu(x), Emu(y), width=Emu(w), height=Emu(h))
+    # add_picture appends on top; put it back where the slot sat (keeps z-order).
+    if parent is not None and pic._element.getparent() is parent:
+        parent.remove(pic._element)
+        parent.insert(min(index, len(parent)), pic._element)
 
 
 def save_presentation_safely(prs: Presentation, output_path: Path) -> None:
@@ -650,7 +816,8 @@ def main() -> None:
         active_label, active_acct, active_tok = cred_pool[cred_idx]
         print(
             f"Active Cloudflare Workers AI account: {active_label} "
-            f"({len(cred_pool)} account(s) available for failover) | Model: {CF_IMAGE_MODEL}"
+            f"({len(cred_pool)} account(s) available for failover) | Model: {CF_IMAGE_MODEL} | "
+            f"Target: {TARGET_WIDTH}x{TARGET_HEIGHT} (3:2)"
         )
     else:
         active_acct, active_tok = "mock", "mock"
@@ -713,7 +880,7 @@ def main() -> None:
             inserted_slides: list[int] = []
             for target in pair.targets:
                 slide_obj = prs.slides[target.slide_index_1based - 1]
-                insert_image_into_slide(slide_obj, pair.cache_path, target)
+                insert_image_into_slide(slide_obj, pair.cache_path, target, pair.prompt_text)
                 inserted_slides.append(target.slide_index_1based)
                 last_updated_slide = target.slide_index_1based
                 slides_updated_count += 1
