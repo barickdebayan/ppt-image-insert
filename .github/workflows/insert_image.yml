@@ -18,16 +18,29 @@ on:
         required: false
         default: ""
         type: string
+      image_model:
+        description: "Image model. Klein 4B (default) = Flux family, sharp, native 3:2. SDXL-Lightning = native 3:2, softer. Flux-1 schnell = square only, auto-cropped to 3:2."
+        required: true
+        default: "@cf/black-forest-labs/flux-2-klein-4b"
+        type: choice
+        options:
+          - "@cf/black-forest-labs/flux-2-klein-4b"
+          - "@cf/bytedance/stable-diffusion-xl-lightning"
+          - "@cf/black-forest-labs/flux-1-schnell"
       mock_test:
         description: "Run local mock images (no Cloudflare API calls/neurons used) to test pipeline?"
         required: false
         default: false
         type: boolean
 
+permissions:
+  contents: read
+
 jobs:
   run-slide-inserter:
     runs-on: ubuntu-latest
     env:
+      PYTHONUNBUFFERED: "1"
       INPUT_SOURCE_PPTX: ${{ inputs.source_pptx }}
       INPUT_START_SLIDE_NO: ${{ inputs.start_slide_no }}
       INPUT_IGNORE_SLIDES: ${{ inputs.ignore_slides }}
@@ -47,9 +60,18 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Warn about stale outputs in the repo
+        run: |
+          shopt -s nullglob
+          stale=(./*_updated.pptx ./generated_images_*)
+          if [ ${#stale[@]} -gt 0 ]; then
+            echo "::warning::Found earlier outputs in the repo (${stale[*]}). The script resumes from *_updated.pptx and reuses cached images; delete them to regenerate everything at 3:2 from the original deck."
+          fi
+
       - name: Run insert_image.py
         id: run_inserter
         env:
+          CF_IMAGE_MODEL: ${{ inputs.image_model }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CF_ACCOUNT_ID_2: ${{ secrets.CF_ACCOUNT_ID_2 }}
