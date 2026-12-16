@@ -27,6 +27,11 @@ on:
           - "@cf/black-forest-labs/flux-2-klein-4b"
           - "@cf/bytedance/stable-diffusion-xl-lightning"
           - "@cf/black-forest-labs/flux-1-schnell"
+      commit_outputs:
+        description: "Commit *_updated.pptx and generated_images_*/ back to the repo after the run, so the next run resumes from them (needed when the daily quota stops a run midway)."
+        required: false
+        default: false
+        type: boolean
       mock_test:
         description: "Run local mock images (no Cloudflare API calls/neurons used) to test pipeline?"
         required: false
@@ -34,7 +39,7 @@ on:
         type: boolean
 
 permissions:
-  contents: read
+  contents: write   # only used by the optional "Commit outputs" step
 
 jobs:
   run-slide-inserter:
@@ -45,6 +50,7 @@ jobs:
       INPUT_START_SLIDE_NO: ${{ inputs.start_slide_no }}
       INPUT_IGNORE_SLIDES: ${{ inputs.ignore_slides }}
       INPUT_MOCK_TEST: ${{ inputs.mock_test }}
+      INPUT_COMMIT_OUTPUTS: ${{ inputs.commit_outputs }}
 
     steps:
       - name: Checkout repository
@@ -60,12 +66,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Warn about stale outputs in the repo
+      - name: Note earlier outputs in the repo
         run: |
           shopt -s nullglob
-          stale=(./*_updated.pptx ./generated_images_*)
-          if [ ${#stale[@]} -gt 0 ]; then
-            echo "::warning::Found earlier outputs in the repo (${stale[*]}). The script resumes from *_updated.pptx and reuses cached images; delete them to regenerate everything at 3:2 from the original deck."
+          found=(./*_updated.pptx ./generated_images_*)
+          if [ ${#found[@]} -gt 0 ]; then
+            echo "::notice::Earlier outputs found (${found[*]}). The script RESUMES from *_updated.pptx (only unfinished slides are filled) and reuses cached images. For a clean re-run from the original deck, delete them from the repo first."
           fi
 
       - name: Run insert_image.py
@@ -112,3 +118,22 @@ jobs:
             ./*_updated.pptx
             ./generated_images_*/
           if-no-files-found: warn
+
+      - name: Commit outputs back to the repo (resume next run)
+        if: ${{ !cancelled() && inputs.commit_outputs }}
+        run: |
+          shopt -s nullglob
+          files=(./*_updated.pptx ./generated_images_*)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "Nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- "${files[@]}"
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "Update generated slides/images (start slide $INPUT_START_SLIDE_NO)"
+            git push
+          fi
