@@ -185,10 +185,18 @@ def parse_cli_args(argv: list[str]) -> tuple[str, Path, str, str, int, bool, set
     )
 
 
+def mask_id(account_id: str) -> str:
+    return f"...{account_id[-4:]}" if len(account_id) > 4 else "****"
+
+
 def build_cf_credential_pool(
     primary_account_id: str, primary_token: str
 ) -> list[tuple[str, str, str]]:
-    """Build ordered deduplicated list of (label, account_id, api_token) tuples."""
+    """Build ordered list of (label, account_id, api_token) tuples, one per distinct account.
+
+    Workers AI's free 10,000-neuron allocation is per ACCOUNT, so two tokens for the same
+    account ID are one quota, not two: duplicates are skipped (with a warning).
+    """
     candidates: list[tuple[str, str, str]] = []
     if primary_account_id.strip() and primary_token.strip():
         candidates.append(
@@ -204,13 +212,25 @@ def build_cf_credential_pool(
         tok = os.environ.get(tok_env, "").strip()
         if acct and tok:
             candidates.append((label, acct, tok))
+        elif acct or tok:
+            print(
+                f"[warn] {acct_env}/{tok_env}: only one of the two is set - skipping this account.",
+                file=sys.stderr,
+            )
 
     pool: list[tuple[str, str, str]] = []
-    seen: set[tuple[str, str]] = set()
+    seen_accounts: set[str] = set()
     for label, acct, tok in candidates:
-        if (acct, tok) not in seen:
-            seen.add((acct, tok))
-            pool.append((label, acct, tok))
+        if acct in seen_accounts:
+            if label not in ("CF_ACCOUNT_ID",):  # primary == CF_ACCOUNT_ID is expected
+                print(
+                    f"[warn] {label} has the same account ID as an earlier entry "
+                    f"({mask_id(acct)}); quota is per account, so it adds no extra capacity.",
+                    file=sys.stderr,
+                )
+            continue
+        seen_accounts.add(acct)
+        pool.append((label, acct, tok))
     return pool
 
 
@@ -815,8 +835,17 @@ def main() -> None:
     if not mock_mode:
         active_label, active_acct, active_tok = cred_pool[cred_idx]
         print(
-            f"Active Cloudflare Workers AI account: {active_label} "
-            f"({len(cred_pool)} account(s) available for failover) | Model: {CF_IMAGE_MODEL} | "
+            f"Cloudflare account pool ({len(cred_pool)} distinct account(s)): "
+            + ", ".join(f"{i + 1}) {lbl} [{mask_id(a)}]" for i, (lbl, a, _) in enumerate(cred_pool))
+        )
+        if len(cred_pool) == 1:
+            print(
+                "[warn] Only ONE Cloudflare account is configured, so there is no failover. "
+                "Check that CF_ACCOUNT_ID_2/CF_API_TOKEN_2 (and _3) exist as repo secrets with "
+                "exactly these names and are non-empty."
+            )
+        print(
+            f"Active account: {active_label} [{mask_id(active_acct)}] | Model: {CF_IMAGE_MODEL} | "
             f"Target: {TARGET_WIDTH}x{TARGET_HEIGHT} (3:2)"
         )
     else:
@@ -862,20 +891,28 @@ def main() -> None:
                         break
                     except QuotaExhaustedError as q_err:
                         if not mock_mode and cred_idx + 1 < len(cred_pool):
+                            used_label, used_acct, _ = cred_pool[cred_idx]
                             cred_idx += 1
                             next_label, active_acct, active_tok = cred_pool[cred_idx]
                             print(
-                                f"  [failover] Daily neuron/rate limit hit on current account ({q_err}); "
-                                f"switching to {next_label} and retrying {pair.label}..."
+                                f"  [failover] {used_label} [{mask_id(used_acct)}] is out of free neurons "
+                                f"(account {cred_idx} of {len(cred_pool)}); switching to {next_label} "
+                                f"[{mask_id(active_acct)}] and retrying {pair.label}..."
                             )
                             continue
-                        halt_reason = f"Daily neuron / rate limit reached across all accounts: {q_err}"
+                        halt_reason = (
+                            f"Daily neuron / rate limit reached on all {len(cred_pool)} configured "
+                            f"account(s) (free allocation resets 00:00 UTC): {q_err}"
+                        )
                         next_or_failed_slide = pair.start_slide
                         raise
 
                 api_calls_made += 1
                 images_generated_this_run += 1
-                print(f"  Image status: GENERATED ('{pair.cache_path}')")
+                print(
+                    f"  Image status: GENERATED ('{pair.cache_path}')"
+                    + ("" if mock_mode else f" via {cred_pool[cred_idx][0]} [{mask_id(active_acct)}]")
+                )
 
             inserted_slides: list[int] = []
             for target in pair.targets:
@@ -891,6 +928,7 @@ def main() -> None:
     except QuotaExhaustedError:
         save_presentation_safely(prs, output_pptx)
         print(f"\n[HALTED] {halt_reason}")
+        print(f"::warning::Run halted early (quota). Last slide updated: {last_updated_slide}. See log for the resume command.")
         print(f"Last slide updated in this run: {last_updated_slide}")
         if next_or_failed_slide is not None:
             print_resume_command(script_name, source_pptx, next_or_failed_slide)
