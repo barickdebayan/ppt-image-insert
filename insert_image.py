@@ -52,6 +52,13 @@ FLUX_STEPS = 4  # flux-1-schnell (max 8). Flux has NO width/height input: always
 SDXL_STEPS = 8  # SDXL-Lightning num_steps (Cloudflare max 20)
 NEGATIVE_PROMPT = "text, letters, words, watermark, logo, caption, deformed, blurry, low quality"
 
+# Safety-filter handling (Cloudflare error 3030 "Your output has been flagged"):
+# the filter has false positives, and each generation is random, so retry; the 2nd and 3rd
+# tries add a "wholesome" suffix; then fall back to another model; then skip the question.
+FLAGGED_MAX_ATTEMPTS = 3
+SAFE_PROMPT_SUFFIX = " Wholesome, family-friendly everyday scene, people in modest everyday clothing."
+FALLBACK_MODEL = os.environ.get("CF_FALLBACK_MODEL", "@cf/bytedance/stable-diffusion-xl-lightning").strip()
+
 # How the picture fills the slot: "cover" = fill + crop overflow, "contain" = fit whole image.
 FIT_MODE = "cover"
 # A group bigger than this share of the slide is treated as layout, not an image slot.
@@ -68,6 +75,10 @@ VRAAG_RE = re.compile(r"\bVraag\s+(\d+)\b", re.IGNORECASE)
 
 class QuotaExhaustedError(Exception):
     """Raised when Cloudflare Workers AI daily neuron/rate limit is reached."""
+
+
+class ContentFlaggedError(Exception):
+    """Raised when Cloudflare's safety filter rejects a prompt/output (HTTP 400, code 3030)."""
 
 
 @dataclass
@@ -589,8 +600,8 @@ def clean_prompt_for_model(prompt: str) -> str:
     return out if out.endswith((".", "!", "?")) else out + "."
 
 
-def model_kind() -> str:
-    name = CF_IMAGE_MODEL.lower()
+def model_kind(model: Optional[str] = None) -> str:
+    name = (model or CF_IMAGE_MODEL).lower()
     if "flux-2" in name:
         return "flux2"   # width/height supported, multipart/form-data request, fixed 4 steps (klein)
     if "flux" in name:
@@ -598,8 +609,8 @@ def model_kind() -> str:
     return "sdxl"        # width/height + negative_prompt, JSON request
 
 
-def model_supports_size() -> bool:
-    return model_kind() != "flux1"
+def model_supports_size(model: Optional[str] = None) -> bool:
+    return model_kind(model) != "flux1"
 
 
 def encode_multipart(fields: dict) -> tuple[bytes, str]:
@@ -614,11 +625,11 @@ def encode_multipart(fields: dict) -> tuple[bytes, str]:
     return "".join(parts).encode("utf-8"), f"multipart/form-data; boundary={boundary}"
 
 
-def build_payload(prompt: str) -> dict:
+def build_payload(prompt: str, model: Optional[str] = None) -> dict:
     cleaned = clean_prompt_for_model(prompt)
-    if model_kind() == "flux2":
+    if model_kind(model) == "flux2":
         return {"prompt": cleaned, "width": TARGET_WIDTH, "height": TARGET_HEIGHT}
-    if not model_supports_size():
+    if not model_supports_size(model):
         # flux-1-schnell accepts only prompt/steps (output is square; cropped to 3:2 after).
         return {"prompt": cleaned[:2048], "steps": FLUX_STEPS}
     return {
@@ -645,14 +656,20 @@ def crop_to_target_ratio(img: Image.Image) -> Image.Image:
     return img.crop((left, 0, left + new_w, h))
 
 
+def is_flagged_error(message: str) -> bool:
+    compact = message.lower().replace(" ", "")
+    return '"code":3030' in compact or "hasbeenflagged" in compact
+
+
 def generate_image_cloudflare(
-    account_id: str, api_token: str, prompt: str, out_path: Path
+    account_id: str, api_token: str, prompt: str, out_path: Path, model: Optional[str] = None
 ) -> None:
     """Call Cloudflare Workers AI REST API to generate an image."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{CF_IMAGE_MODEL}"
-    fields = build_payload(prompt)
-    if model_kind() == "flux2":
+    model = model or CF_IMAGE_MODEL
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
+    fields = build_payload(prompt, model)
+    if model_kind(model) == "flux2":
         payload, content_type = encode_multipart(fields)
     else:
         payload, content_type = json.dumps(fields).encode("utf-8"), "application/json"
@@ -679,6 +696,8 @@ def generate_image_cloudflare(
                 parsed = json.loads(raw_bytes.decode("utf-8", errors="replace"))
                 if not parsed.get("success", True):
                     err_text = json.dumps(parsed.get("errors") or parsed)
+                    if is_flagged_error(err_text):
+                        raise ContentFlaggedError(err_text)
                     if is_quota_error(None, err_text):
                         raise QuotaExhaustedError(err_text)
                     raise RuntimeError(f"Cloudflare API error: {err_text}")
@@ -707,6 +726,8 @@ def generate_image_cloudflare(
         except urllib.error.HTTPError as http_err:
             err_body = http_err.read().decode("utf-8", errors="replace")
             full_msg = f"HTTP {http_err.code}: {err_body}"
+            if is_flagged_error(err_body):
+                raise ContentFlaggedError(full_msg) from http_err
             if is_quota_error(http_err.code, err_body):
                 raise QuotaExhaustedError(full_msg) from http_err
             if is_transient_error(http_err.code, err_body) and attempt < MAX_TRANSIENT_RETRIES:
@@ -719,7 +740,7 @@ def generate_image_cloudflare(
                 continue
             raise RuntimeError(full_msg) from http_err
 
-        except QuotaExhaustedError:
+        except (QuotaExhaustedError, ContentFlaggedError):
             raise
 
         except Exception as exc:
@@ -735,6 +756,33 @@ def generate_image_cloudflare(
                 backoff *= 2
                 continue
             raise
+
+
+def generate_with_moderation_handling(
+    account_id: str, api_token: str, prompt: str, out_path: Path
+) -> bool:
+    """Generate one image; survive safety-filter rejections. Returns False if all attempts flagged."""
+    attempts = [(CF_IMAGE_MODEL, prompt)]
+    attempts += [(CF_IMAGE_MODEL, prompt + SAFE_PROMPT_SUFFIX)] * (FLAGGED_MAX_ATTEMPTS - 1)
+    if FALLBACK_MODEL and FALLBACK_MODEL != CF_IMAGE_MODEL:
+        attempts.append((FALLBACK_MODEL, prompt + SAFE_PROMPT_SUFFIX))
+
+    for n, (model, attempt_prompt) in enumerate(attempts, start=1):
+        try:
+            generate_image_cloudflare(account_id, api_token, attempt_prompt, out_path, model=model)
+            if n > 1:
+                extra = " with softened prompt" if attempt_prompt != prompt else ""
+                print(f"  [moderation] passed on attempt {n}/{len(attempts)} ({model}{extra})")
+            return True
+        except ContentFlaggedError:
+            last = n == len(attempts)
+            print(
+                f"  [moderation] attempt {n}/{len(attempts)} flagged by Cloudflare's safety filter "
+                f"({model}); {'giving up on this question' if last else 'retrying'}..."
+            )
+            if not last and PACING_DELAY_SEC > 0:
+                time.sleep(PACING_DELAY_SEC)
+    return False
 
 
 def apply_fit(pic, img_w: int, img_h: int, left: int, top: int, width: int, height: int) -> None:
@@ -858,6 +906,7 @@ def main() -> None:
     api_calls_made = 0
     halt_reason: Optional[str] = None
     next_or_failed_slide: Optional[int] = None
+    skipped_flagged: list[QuestionPair] = []
 
     ignored_str = ", ".join(str(n) for n in sorted(ignored_slides)) if ignored_slides else "none"
     print(
@@ -880,12 +929,13 @@ def main() -> None:
                 if not mock_mode and api_calls_made > 0 and PACING_DELAY_SEC > 0:
                     time.sleep(PACING_DELAY_SEC)
 
+                generated_ok = True
                 while True:
                     try:
                         if mock_mode:
                             generate_mock_image(pair.label, pair.cache_path)
                         else:
-                            generate_image_cloudflare(
+                            generated_ok = generate_with_moderation_handling(
                                 active_acct, active_tok, pair.prompt_text, pair.cache_path
                             )
                         break
@@ -908,6 +958,13 @@ def main() -> None:
                         raise
 
                 api_calls_made += 1
+                if not generated_ok:
+                    skipped_flagged.append(pair)
+                    print(
+                        f"  [SKIPPED] {pair.label} (slides {slide_list_str}): every attempt was flagged by the "
+                        f"safety filter. The prompt box is left on the slide; edit the prompt and re-run."
+                    )
+                    continue
                 images_generated_this_run += 1
                 print(
                     f"  Image status: GENERATED ('{pair.cache_path}')"
@@ -965,6 +1022,15 @@ def main() -> None:
     print(f"Slides updated this run             : {slides_updated_count}")
     print(f"Remaining unprocessed questions     : {len(remaining_pairs)}")
     print(f"Remaining unprocessed target slides : {remaining_slides}")
+    print(f"Skipped (safety-filter flagged)     : {len(skipped_flagged)}")
+    for sp in skipped_flagged:
+        sl = ", ".join(str(t.slide_index_1based) for t in sp.targets)
+        print(f"    - {sp.label} (slides {sl}): {sp.prompt_text[:110]}")
+    if skipped_flagged:
+        print(
+            f"::warning::{len(skipped_flagged)} question(s) were skipped because Cloudflare's safety "
+            f"filter flagged every attempt. See the log for their slides and prompts."
+        )
 
 
 if __name__ == "__main__":
